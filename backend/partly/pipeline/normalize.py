@@ -103,13 +103,25 @@ _UNIT_RE = re.compile(
 )
 
 
+_SUFFIX_WORDS = "|".join(sorted(set(_SUFFIXES) | set(_SUFFIXES.values()), key=len, reverse=True))
+# A bare label right after the street suffix: "198 East 16th Avenue C2", "12 W 9th Ave B10".
+_TRAILING_UNIT_RE = re.compile(
+    rf"^(?P<street>.*?\b(?:{_SUFFIX_WORDS})\.?)\s*,?\s+(?P<unit>[a-z]?\d{{1,4}}[a-z]?|[a-z])$", re.I
+)
+
+
 def split_unit(address: str) -> tuple[str, Optional[str]]:
-    """'130 E Woodruff Ave Apt 1C' -> ('130 E Woodruff Ave', '1C')."""
+    """'130 E Woodruff Ave Apt 1C' -> ('130 E Woodruff Ave', '1C');
+    '198 East 16th Avenue C2' -> ('198 East 16th Avenue', 'C2')."""
     m = _UNIT_RE.search(address)
-    if not m:
-        return address.strip(" ,-~"), None
-    street = address[: m.start()].strip(" ,-~")
-    return street, m.group(1).upper()
+    if m:
+        return address[: m.start()].strip(" ,-~"), m.group(1).upper()
+    cleaned = address.strip(" ,-~")
+    t = _TRAILING_UNIT_RE.match(cleaned)
+    # A lone N/S/E/W after the suffix is a direction ("... Avenue N"), not a unit.
+    if t and t.group("unit").lower() not in {"n", "s", "e", "w"}:
+        return t.group("street").strip(" ,"), t.group("unit").upper()
+    return cleaned, None
 
 
 def normalize_street(street: str) -> str:

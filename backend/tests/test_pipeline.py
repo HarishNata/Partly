@@ -159,3 +159,23 @@ def test_geocode_miss_is_cached(db, monkeypatch):
     assert g.geocode(db, "nowhere", "Columbus", "OH", client=client) is None
     assert g.geocode(db, "nowhere", "Columbus", "OH", client=httpx.Client(
         transport=httpx.MockTransport(lambda req: 1 / 0))) is None  # cache hit, no request
+
+
+def test_same_source_same_address_stays_separate(db):
+    # Pella lists "198 E 16th Ave 1BR" and "198 E 16th Ave - Townhouse" with no unit labels.
+    upsert_listing(db, raw(source="pella", source_id="a", street="198 E 16th Ave", rent=800, beds=1))
+    upsert_listing(db, raw(source="pella", source_id="b", street="198 E 16th Ave", rent=1550, beds=3))
+    res = upsert_listing(db, raw(source="krg", source_id="k", street="198 East 16th Avenue", rent=800, beds=1))
+    db.commit()
+    assert res.merged_into_existing_unit
+    assert len(db.exec(select(Unit)).all()) == 2
+
+
+def test_fuzzy_requires_matching_unit_labels(db):
+    upsert_listing(db, raw(source="pella", source_id="a6", street="198 E 16th Ave", unit="A6", rent=1450, beds=2))
+    # Same building and price but labelled C2 (or unlabelled): must not merge into A6.
+    upsert_listing(db, raw(source="osu_offcampus", source_id="c2", street="198 East 16th Ave Rear", unit="C2",
+                           rent=1450, beds=2))
+    upsert_listing(db, raw(source="krg", source_id="x", street="198 East 16th Ave Rear", rent=1450, beds=2))
+    db.commit()
+    assert len(db.exec(select(Unit)).all()) == 3

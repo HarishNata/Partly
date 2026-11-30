@@ -35,6 +35,11 @@ def test_split_unit():
     assert split_unit("2233 Neil Avenue Unit I") == ("2233 Neil Avenue", "I")
     assert split_unit("45 Saint Botolph St #G") == ("45 Saint Botolph St", "G")
     assert split_unit("2240 NEIL AVENUE") == ("2240 NEIL AVENUE", None)
+    assert split_unit("198 East 16th Avenue C2") == ("198 East 16th Avenue", "C2")
+    assert split_unit("12 W 9th Ave B10") == ("12 W 9th Ave", "B10")
+    assert split_unit("1695 North Fourth Street") == ("1695 North Fourth Street", None)
+    assert split_unit("100 Main St W") == ("100 Main St W", None)
+    assert split_unit("40 E Lane Ave 1BR") == ("40 E Lane Ave 1BR", None)
 
 
 def test_address_key_equivalence():

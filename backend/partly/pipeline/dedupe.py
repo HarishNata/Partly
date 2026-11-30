@@ -3,8 +3,9 @@
 Matching, in order:
 1. The source listing was seen before -> keep its unit.
 2. Same normalized address + unit label (``address_key``) -> same unit.
-3. Fuzzy (cross-source only): within 15 m, same bed count, rent within 5%, and the unit
-   labels don't conflict (one side has no label, or they normalize equal).
+3. Fuzzy: within 15 m, same bed count, rent within 5%, identical normalized unit label.
+A unit never holds two listings from the same source: one source's separate adverts
+are separate units, even when they share an address (e.g. "1BR" and "Townhouse").
 """
 from __future__ import annotations
 
@@ -77,15 +78,19 @@ def find_fuzzy_unit(session: Session, raw: RawListing) -> Unit | None:
     for unit in candidates:
         if haversine_m(raw.lat, raw.lng, unit.lat, unit.lng) > FUZZY_METERS:
             continue
-        u_unit = normalize_unit(unit.unit)
-        if raw_unit and u_unit and raw_unit != u_unit:
+        if normalize_unit(unit.unit) != raw_unit:
             continue
         listings = session.exec(select(SourceListing).where(SourceListing.unit_id == unit.id)).all()
         if any(l.source == raw.source for l in listings):
-            continue  # never merge two listings from the same source
+            continue
         if any(_rent_close(raw_rent, _effective_rent(l.rent, l.rent_per_person, unit.beds)) for l in listings):
             return unit
     return None
+
+
+def _has_source(session: Session, unit_id: int, source: str) -> bool:
+    return session.exec(select(SourceListing.id).where(
+        SourceListing.unit_id == unit_id, SourceListing.source == source)).first() is not None
 
 
 def _apply_unit_fields(unit: Unit, raw: RawListing, landlord: Landlord | None):
@@ -114,7 +119,10 @@ def upsert_listing(session: Session, raw: RawListing, now=None) -> UpsertResult:
     unit = session.get(Unit, listing.unit_id) if listing and listing.unit_id else None
     key = address_key(raw.street, raw.unit)
     if unit is None:
-        unit = session.exec(select(Unit).where(Unit.address_key == key)).first()
+        for candidate in session.exec(select(Unit).where(Unit.address_key == key)).all():
+            if not _has_source(session, candidate.id, raw.source):
+                unit = candidate
+                break
         if unit is None:
             unit = find_fuzzy_unit(session, raw)
         if unit is not None:
