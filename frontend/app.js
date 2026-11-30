@@ -1,14 +1,15 @@
 (() => {
   const data = window.MOCK;
-  // The mock data is set in the week of Oct 22, 2026.
-  const TODAY = new Date("2026-10-22T09:00:00");
+  // The mock data is set in the week of Oct 22, 2026. Live mode uses the real date.
+  let TODAY = new Date("2026-10-22T09:00:00");
 
-  const state = { tab: "listings", thread: null };
+  // live: listings come from the Partly API. mock: window.MOCK (API unreachable).
+  const state = { tab: "listings", thread: null, live: false, loading: true, total: 0 };
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const clamp = (n) => Math.max(0, Math.min(1, n));
   const byId = (id) => data.listings.find((l) => l.id === id);
-  const money = (n) => `$${n.toLocaleString()}`;
+  const money = (n) => (n == null ? "—" : `$${Math.round(n).toLocaleString()}`);
   const fmtDate = (iso, opts = { month: "short", day: "numeric" }) => new Date(iso).toLocaleDateString(undefined, opts);
   const fmtTime = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   const fmtStamp = (iso) => `${fmtDate(iso)}, ${fmtTime(iso)}`;
@@ -33,11 +34,12 @@
   function score(l) {
     const { budget, maxCommute, moveIn } = data.intake;
     const w = data.weights;
-    const lateDays = (new Date(l.available) - new Date(moveIn)) / 864e5;
+    // Unknown values score neutral-to-low instead of breaking the ranking.
+    const lateDays = l.available ? (new Date(l.available) - new Date(moveIn)) / 864e5 : 0;
     const parts = {
-      price: clamp((budget * 1.15 - l.rent) / (budget * 0.6)),
-      commute: clamp((maxCommute * 1.2 - l.commute) / (maxCommute * 1.2 - 5)),
-      reviews: clamp((l.reviews - 2.5) / 2.5) * Math.min(1, 0.6 + l.reviewCount / 25),
+      price: l.rent == null ? 0.3 : clamp((budget * 1.15 - l.rent) / (budget * 0.6)),
+      commute: l.commute == null ? 0.3 : clamp((maxCommute * 1.2 - l.commute) / (maxCommute * 1.2 - 5)),
+      reviews: l.reviews == null ? 0.5 : clamp((l.reviews - 2.5) / 2.5) * Math.min(1, 0.6 + l.reviewCount / 25),
       moveIn: lateDays <= 0 ? 1 : clamp(1 - lateDays / 30),
     };
     const total = Object.keys(parts).reduce((s, k) => s + parts[k] * w[k], 0);
@@ -47,8 +49,12 @@
 
   function problems(l) {
     const out = [];
-    if (l.rent > data.intake.budget) out.push(`${money(l.rent - data.intake.budget)} over budget`);
-    if (l.commute > data.intake.maxCommute) out.push(`${l.commute - data.intake.maxCommute} min over your commute limit`);
+    if (l.rent != null && l.rent > data.intake.budget) out.push(`${money(l.rent - data.intake.budget)} over budget`);
+    if (l.commute != null && l.commute > data.intake.maxCommute) out.push(`${l.commute - data.intake.maxCommute} min over your commute limit`);
+    if (l.available && data.intake.moveIn) {
+      const late = Math.round((new Date(l.available) - new Date(data.intake.moveIn)) / 864e5);
+      if (late > 14) out.push(`Available ${late} days after your move-in`);
+    }
     return out;
   }
 
@@ -69,6 +75,7 @@
     $("i-move").value = i.moveIn;
     $("i-commute").value = i.maxCommute;
     $("i-commute-val").textContent = `${i.maxCommute} min`;
+    $("i-mode").value = i.mode || "walk";
   }
 
   function renderWeights() {
@@ -89,7 +96,7 @@
     const r = ranked();
     const fits = r.filter((x) => !x.p.length).length;
     const i = data.intake;
-    $("headline").textContent = `${fits} apartment${fits === 1 ? "" : "s"} fit your search`;
+    $("headline").textContent = state.loading ? "Finding listings…" : `${fits} apartment${fits === 1 ? "" : "s"} fit your search`;
     $("subhead").textContent = `Under ${money(i.budget)} · within ${i.maxCommute} min of ${shortDest()} · move in ${fmtDate(i.moveIn + "T12:00", { month: "short", day: "numeric", year: "numeric" })}`;
     const count = (s) => data.listings.filter((l) => l.outreach === s).length;
     const messaged = data.listings.filter((l) => l.outreach !== "none").length;
@@ -123,24 +130,30 @@
         <div class="score" style="--pct:${s}" title="Match score ${s} of 100"><span>${s}</span></div>
         <div class="card-main">
           <div class="card-title"><h2>${esc(l.title)}</h2>${pill(l.outreach)}</div>
-          <div class="addr">${esc(l.address)} · ${esc(l.area)}</div>
+          <div class="addr">${esc(l.address)}${l.area ? ` · ${esc(l.area)}` : ""}</div>
           <div class="facts">
-            <span class="commute ${routeClass(l.route)}"><span class="bar"></span><b>${l.commute} min</b>&nbsp;${esc(l.route)}</span>
-            <span><span class="stars">★ ${l.reviews.toFixed(1)}</span> <span class="muted">(${l.reviewCount} student reviews)</span></span>
-            <span><b>${l.beds ? `${l.beds} bd` : "Studio"}</b> · ${l.baths} ba · <b>${l.sqft}</b> sq ft</span>
-            <span>Available <b>${fmtDate(l.available + "T12:00")}</b></span>
+            ${l.commute != null
+              ? `<span class="commute ${routeClass(l.route)}"><span class="bar"></span><b>${l.commute} min</b>&nbsp;${esc(l.route)}</span>`
+              : `<span class="muted">${esc(l.route || "Commute unknown")}</span>`}
+            ${l.reviews != null ? `<span><span class="stars">★ ${l.reviews.toFixed(1)}</span> <span class="muted">(${l.reviewCount} student reviews)</span></span>` : ""}
+            <span><b>${l.beds ? `${l.beds} bd` : l.beds === 0 ? "Studio" : "? bd"}</b>${l.baths != null ? ` · ${l.baths} ba` : ""}${l.sqft ? ` · <b>${l.sqft}</b> sq ft` : ""}</span>
+            <span>${l.available && new Date(l.available + "T12:00") > TODAY ? `Available <b>${fmtDate(l.available + "T12:00", { month: "short", day: "numeric", year: "numeric" })}</b>` : "Available <b>now</b>"}</span>
+            ${l.daysListed != null ? `<span class="muted">Listed ${l.daysListed ? `${l.daysListed}d ago` : "today"}</span>` : ""}
           </div>
-          <p class="quote">“${esc(l.reviewQuote)}”</p>
+          ${l.reviewQuote ? `<p class="quote">“${esc(l.reviewQuote)}”</p>` : l.description ? `<p class="desc">${esc(l.description)}</p>` : ""}
           <div class="tags">${l.amenities.map((a) => `<span class="tag">${esc(a)}</span>`).join("")}</div>
           ${p.map((x) => `<div class="flag">${esc(x)}</div>`).join("")}
         </div>
         <div class="card-side">
-          <div class="price">${money(l.rent)}<small>/mo</small></div>
-          <div class="source">via ${esc(l.source)}</div>
+          ${l.photo ? `<img class="thumb" src="${esc(l.photo)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
+          ${l.perPersonOnly
+            ? `<div class="price">${money(l.rentPerPerson)}<small>/person</small></div><div class="source">≈ ${money(l.rent)}/mo whole unit</div>`
+            : `<div class="price">${money(l.rent)}<small>/mo</small></div>${l.rentPerPerson && l.beds > 1 ? `<div class="source">${money(l.rentPerPerson)}/person</div>` : ""}`}
+          <div class="source">via ${l.url ? `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.source)}</a>` : esc(l.source)}${l.otherSources > 0 ? ` +${l.otherSources}` : ""}</div>
           ${actionFor(l)}
         </div>
       </article>`)
-      .join("")}</div>`;
+      .join("") || `<div class="empty">${state.loading ? "Loading listings…" : "No listings match. Try a higher budget or a longer commute."}</div>`}</div>`;
   }
 
   // ---- Outreach -----------------------------------------------------------
@@ -171,7 +184,7 @@
           .join("")}</div>
         <section class="panel">
           <div class="thread-head">
-            <div><h2>${esc(cur.landlord)}</h2><div class="muted">${esc(cur.address)} · ${money(cur.rent)}/mo</div></div>
+            <div><h2>${esc(cur.landlord)}</h2><div class="muted">${esc(cur.address)} · ${money(cur.rent)}/mo${cur.contact ? [cur.contact.phone, cur.contact.email].filter(Boolean).map((c) => ` · ${esc(c)}`).join("") : ""}</div></div>
             ${pill(cur.outreach)}
           </div>
           <div class="messages">${msgs
@@ -211,7 +224,7 @@
               const l = byId(v.listing);
               return `<div class="agenda-row">
                 <time>${fmtDate(v.at, { weekday: "short", month: "short", day: "numeric" })}, ${fmtTime(v.at)}</time>
-                <div><b>${esc(l.title)}</b><div class="muted">${esc(l.address)} · ${l.commute} min to ${esc(shortDest())} · ${money(l.rent)}/mo</div></div>
+                <div><b>${esc(l.title)}</b><div class="muted">${esc(l.address)}${l.commute != null ? ` · ${l.commute} min to ${esc(shortDest())}` : ""} · ${money(l.rent)}/mo</div></div>
                 ${v.tentative ? `<span class="pill replied">Waiting to confirm</span>` : `<span class="pill booked">Confirmed</span>`}
               </div>`;
             })
@@ -294,10 +307,15 @@
       destination: $("i-dest").value.trim() || data.intake.destination,
       moveIn: $("i-move").value || data.intake.moveIn,
       maxCommute: parseInt($("i-commute").value, 10),
+      mode: $("i-mode").value,
     });
     state.tab = "listings";
-    render();
-    toast("Search updated");
+    if (state.live) {
+      loadLive().then((ok) => toast(ok ? `Search updated · ${state.total} listings in range` : "Couldn't reach the listings service"));
+    } else {
+      render();
+      toast("Search updated");
+    }
   });
 
   $("weights").addEventListener("input", (e) => {
@@ -308,7 +326,63 @@
     renderListings();
   });
 
+  // ---- Live data ----------------------------------------------------------
+
+  async function loadLive() {
+    if (!window.PartlyAPI) return false;
+    state.loading = true;
+    renderHeader();
+    try {
+      const res = await window.PartlyAPI.loadListings(data.intake);
+      // Outreach state lives only in this page for now; keep it across re-queries.
+      const prev = Object.fromEntries(data.listings.map((l) => [l.id, l.outreach]));
+      data.listings = res.listings.map((l) => ({ ...l, outreach: prev[l.id] || "none" }));
+      data.viewings = data.viewings.filter((v) => data.listings.some((l) => l.id === v.listing));
+      state.total = res.total;
+      return true;
+    } catch (err) {
+      console.warn("Partly API unavailable:", err);
+      return false;
+    } finally {
+      state.loading = false;
+      render();
+    }
+  }
+
+  async function boot() {
+    renderWeights();
+    try {
+      const meta = await window.PartlyAPI.get("meta");
+      // Live mode: Ohio State defaults, empty outreach, real dates.
+      state.live = true;
+      TODAY = new Date();
+      Object.assign(data.intake, {
+        budget: 2000,
+        destination: meta.market.destinations[0].name,
+        moveIn: `${TODAY.getMonth() < 7 ? TODAY.getFullYear() : TODAY.getFullYear() + 1}-08-01`,
+        maxCommute: 20,
+        mode: "walk",
+      });
+      data.listings = [];
+      data.messages = {};
+      data.viewings = [];
+      const sources = Object.values(meta.sources).filter(Boolean);
+      const latest = sources.map((s) => s.finished_at).filter(Boolean).sort().pop();
+      $("data-note").textContent = `Live data · ${meta.active_units} listings from ${sources.map((s) => s.label).join(", ")}` +
+        (latest ? ` · updated ${fmtStamp(latest)}` : "");
+      renderIntake();
+      if (!(await loadLive())) throw new Error("listings failed");
+    } catch (err) {
+      console.info("Showing mock data:", err.message);
+      state.live = false;
+      state.loading = false;
+      $("data-note").textContent = "Showing mock data";
+      renderIntake();
+      render();
+    }
+  }
+
   renderIntake();
-  renderWeights();
   render();
+  boot();
 })();

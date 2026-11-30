@@ -1,0 +1,90 @@
+"""Crawl orchestration: scrape -> upsert/dedupe -> price history -> inactivation -> enrich."""
+from __future__ import annotations
+
+import logging
+
+from sqlmodel import Session, select
+
+from ..db import get_engine, init_db
+from ..models import CrawlRun, Unit, utcnow
+from ..scrapers.base import Fetcher
+from ..scrapers.registry import SCRAPERS
+from .commute import compute_commutes, units_needing_commutes
+from .dedupe import deactivate_unseen, upsert_listing
+from .geocode import geocode
+
+log = logging.getLogger(__name__)
+
+
+def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | None = None,
+                 max_details: int | None = None) -> CrawlRun:
+    init_db()
+    engine = get_engine()
+    own = fetcher is None
+    fetcher = fetcher or Fetcher()
+    scraper = SCRAPERS[name](fetcher, max_pages=max_pages, max_details=max_details)
+    with Session(engine) as session:
+        run = CrawlRun(source=name)
+        session.add(run)
+        session.commit()
+        session.refresh(run)
+        started = run.started_at
+        try:
+            for raw in scraper.scrape():
+                try:
+                    res = upsert_listing(session, raw)
+                    session.commit()
+                except Exception as e:  # one bad listing shouldn't sink the run
+                    session.rollback()
+                    scraper.errors.append(f"{raw.source_id}: upsert {e}")
+                    continue
+                run.seen += 1
+                run.created += res.created
+                run.updated += not res.created
+                run.price_changes += res.price_changed
+                if run.seen % 25 == 0:
+                    log.info("%s: %d listings", name, run.seen)
+            if scraper.complete and run.seen > 0:
+                run.deactivated = deactivate_unseen(session, name, started)
+            else:
+                log.warning("%s: partial crawl, skipping inactivation", name)
+            run.status = "ok" if scraper.complete and not scraper.errors else "partial"
+        except Exception as e:
+            session.rollback()
+            log.exception("%s crawl failed", name)
+            run.status = "failed"
+            scraper.errors.append(f"fatal: {e}")
+        finally:
+            if own:
+                fetcher.close()
+        run.errors = scraper.errors[:200]
+        run.finished_at = utcnow()
+        session.add(run)
+        session.commit()
+        session.refresh(run)
+        return run
+
+
+def enrich() -> dict:
+    """Geocode units without coordinates, then fill commute times."""
+    init_db()
+    with Session(get_engine()) as session:
+        missing = session.exec(select(Unit).where(Unit.lat.is_(None), Unit.active == True)).all()  # noqa: E712
+        geocoded = 0
+        for unit in missing:
+            hit = geocode(session, unit.street, unit.city, unit.state, unit.zip)
+            if hit:
+                unit.lat, unit.lng, unit.geocode_source = hit[0], hit[1], "nominatim"
+                session.add(unit)
+                session.commit()
+                geocoded += 1
+        commutes = compute_commutes(session, units_needing_commutes(session))
+        return {"geocoded": geocoded, "geocode_misses": len(missing) - geocoded, "commute_rows": commutes}
+
+
+def crawl_all(sources: list[str] | None = None, **limits) -> list[CrawlRun]:
+    runs = []
+    for name in sources or list(SCRAPERS):
+        runs.append(crawl_source(name, **limits))
+    enrich()
+    return runs

@@ -1,0 +1,50 @@
+from datetime import date
+
+from partly.pipeline.normalize import (
+    address_key, name_key, normalize_phone, parse_baths, parse_beds, parse_date, parse_money,
+    parse_money_range, split_unit,
+)
+
+
+def test_money():
+    assert parse_money("$1,900.00") == 1900
+    assert parse_money("$475") == 475
+    assert parse_money("n/a") is None
+    assert parse_money_range("$475.00 - $1,900.00") == (475, 1900)
+    assert parse_money_range("$380.00") == (380, 380)
+    assert parse_money_range("") == (None, None)
+
+
+def test_beds_baths():
+    assert parse_beds("3 beds") == 3
+    assert parse_beds("Studio") == 0
+    assert parse_baths("2 full, 1 half baths") == 2.5
+    assert parse_baths("1 full, 0 half") == 1
+    assert parse_baths("3.5 Bath") == 3.5
+
+
+def test_dates():
+    assert parse_date("08-01-2027") == date(2027, 8, 1)
+    assert parse_date("Available August 2027") == date(2027, 8, 1)
+    assert parse_date("Not Available") is None
+    assert parse_date("Now") is None
+
+
+def test_split_unit():
+    assert split_unit("130 E Woodruff Ave Apt 1C ~ Renovated") == ("130 E Woodruff Ave", "1C")
+    assert split_unit("2233 Neil Avenue Unit I") == ("2233 Neil Avenue", "I")
+    assert split_unit("45 Saint Botolph St #G") == ("45 Saint Botolph St", "G")
+    assert split_unit("2240 NEIL AVENUE") == ("2240 NEIL AVENUE", None)
+
+
+def test_address_key_equivalence():
+    assert address_key("27 East Patterson Avenue", None) == address_key("27 E. Patterson Ave", None)
+    assert address_key("2233 Neil Avenue", "I") == address_key("2233 NEIL AVE", "i")
+    assert address_key("2233 Neil Avenue", "I") != address_key("2233 Neil Avenue", "E")
+
+
+def test_names_and_phones():
+    assert name_key("S&G Properties, LLC") == name_key("S and G Properties")
+    assert normalize_phone("Local: 614-395-1993") == "614-395-1993"
+    assert normalize_phone("+1 (614) 291 8000") == "614-291-8000"
+    assert normalize_phone("123") is None
