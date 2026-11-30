@@ -146,7 +146,7 @@
         </div>
         <div class="card-side">
           ${l.photo ? `<img class="thumb" src="${esc(l.photo)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
-          ${l.perPersonOnly
+          ${l.perPersonOnly && l.beds > 1
             ? `<div class="price">${money(l.rentPerPerson)}<small>/person</small></div><div class="source">≈ ${money(l.rent)}/mo whole unit</div>`
             : `<div class="price">${money(l.rent)}<small>/mo</small></div>${l.rentPerPerson && l.beds > 1 ? `<div class="source">${money(l.rentPerPerson)}/person</div>` : ""}`}
           <div class="source">via ${l.url ? `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.source)}</a>` : esc(l.source)}${l.otherSources > 0 ? ` +${l.otherSources}` : ""}</div>

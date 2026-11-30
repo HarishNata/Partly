@@ -147,6 +147,11 @@ class Fetcher:
         raise RuntimeError("unreachable")
 
 
+def is_gone(exc: Exception) -> bool:
+    """A detail page that 404s/410s was removed between the search crawl and the fetch."""
+    return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (404, 410)
+
+
 class BaseScraper(ABC):
     name: str = ""
     base_url: str = ""
@@ -158,6 +163,7 @@ class BaseScraper(ABC):
         self.max_pages = max_pages
         self.max_details = max_details
         self.errors: list[str] = []
+        self.gone: list[str] = []  # listings removed mid-crawl (not an error)
         self.complete = True  # False when limits or errors stopped us short of the full set
 
     @abstractmethod

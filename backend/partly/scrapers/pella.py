@@ -15,7 +15,7 @@ from selectolax.lexbor import LexborHTMLParser
 from ..pipeline.normalize import (
     clean_text, normalize_phone, parse_baths, parse_beds, parse_date, parse_money, split_unit,
 )
-from .base import BaseScraper, RawLandlord, RawListing
+from .base import BaseScraper, is_gone, RawLandlord, RawListing
 
 BASE = "https://pellaco.com"
 SEARCH_URL = BASE + "/property-search"
@@ -171,5 +171,8 @@ class PellaScraper(BaseScraper):
             try:
                 yield parse_detail(self.fetcher.get(BASE + path), path, card)
             except Exception as e:
+                if is_gone(e):
+                    self.gone.append(path)
+                    continue
                 self.errors.append(f"{path}: {e}")
                 self.complete = False

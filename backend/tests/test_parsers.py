@@ -102,3 +102,26 @@ class TestKrg:
         u = krg.parse_list_page(fixture("krg/campus_rentals.html"))[0]
         r = krg.build_listing(u, None)
         assert r.landlord.name == "Kohr Royer Griffith" and r.rent
+
+
+def test_osu_detail_404_is_not_an_error():
+    import httpx
+
+    from partly.scrapers.base import Fetcher
+
+    search = fixture("osu_offcampus/search_page1.html")
+    detail = fixture("osu_offcampus/detail_10128.html")
+
+    def handler(req):
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if "property=20227" in str(req.url):
+            return httpx.Response(404)  # removed after the search page listed it
+        if "property=" in str(req.url):
+            return httpx.Response(200, text=detail)
+        return httpx.Response(200, text=search)
+
+    f = Fetcher(user_agent="t", min_delay=0, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    s = osu_offcampus.OsuOffCampusScraper(f, max_pages=1)
+    out = list(s.scrape())
+    assert len(out) == 11 and s.gone == ["20227"] and s.errors == []

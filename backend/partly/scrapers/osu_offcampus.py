@@ -17,7 +17,7 @@ from ..pipeline.normalize import (
     clean_text, normalize_phone, parse_baths, parse_beds, parse_date, parse_int,
     parse_money, parse_money_range, split_unit, yes,
 )
-from .base import BaseScraper, RawLandlord, RawListing
+from .base import BaseScraper, is_gone, RawLandlord, RawListing
 
 BASE = "https://offcampus.osu.edu/myoffcampus/"
 SEARCH_URL = BASE + "search-housing.aspx?pricefrom=0&campus=1&sort=1&alllandlords=0"
@@ -258,5 +258,8 @@ class OsuOffCampusScraper(BaseScraper):
             try:
                 yield parse_detail(self.fetcher.get(DETAIL_URL.format(id=pid)), pid, card)
             except Exception as e:
+                if is_gone(e):
+                    self.gone.append(pid)
+                    continue
                 self.errors.append(f"property {pid}: {e}")
                 self.complete = False
