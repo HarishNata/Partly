@@ -87,6 +87,14 @@ def test_meta(client):
     assert m["commute_provider"] == "estimate"
 
 
+def test_meta_reports_redirects(client, db):
+    from partly.models import CrawlRun
+
+    db.add(CrawlRun(source="krg", status="ok", seen=12, redirects=12))
+    db.commit()
+    assert client.get("/api/meta").json()["sources"]["krg"]["redirects"] == 12
+
+
 def test_frontend_served(client):
     r = client.get("/")
     assert r.status_code == 200 and "<title>Partly</title>" in r.text

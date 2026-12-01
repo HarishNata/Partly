@@ -113,4 +113,7 @@ class CrawlRun(SQLModel, table=True):
     updated: int = 0
     price_changes: int = 0
     deactivated: int = 0
+    # Redirect hops followed. Above 0 usually means a scraper's URLs drifted from the site's
+    # canonical ones (each costs an extra request): update the scraper.
+    redirects: int = 0
     errors: list = Field(default_factory=list, sa_column=Column(JSON))

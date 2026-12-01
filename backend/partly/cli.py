@@ -31,7 +31,8 @@ def main(argv=None):
         for name in args.source or list(SCRAPERS):
             run = crawl_source(name, max_pages=args.max_pages, max_details=args.max_details)
             print(f"{name}: status={run.status} seen={run.seen} created={run.created} "
-                  f"price_changes={run.price_changes} deactivated={run.deactivated} errors={len(run.errors)}")
+                  f"price_changes={run.price_changes} deactivated={run.deactivated} "
+                  f"redirects={run.redirects} errors={len(run.errors)}")
             for e in run.errors[:5]:
                 print("   ", e)
         if not args.no_enrich:

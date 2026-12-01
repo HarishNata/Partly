@@ -319,3 +319,30 @@ def test_failed_deactivation_is_not_reported(db, monkeypatch):
     db.expire_all()
     gone = db.exec(select(SourceListing).where(SourceListing.source_id == "gone")).one()
     assert gone.active  # rolled back, and the run row agrees
+
+
+def test_crawl_run_records_redirects(db, monkeypatch):
+    import httpx
+
+    from partly.pipeline import run as runmod
+    from partly.scrapers.base import BaseScraper, Fetcher
+
+    def handler(req):
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if req.url.path == "/unit":  # the scraper's URL drifted; the site redirects every fetch
+            return httpx.Response(301, headers={"Location": "/unit/"})
+        return httpx.Response(200, text="ok")
+
+    class Fake(BaseScraper):
+        name = "krg"
+
+        def scrape(self):
+            for i in range(3):
+                self.fetcher.get("https://x.test/unit")
+                yield raw(source="krg", source_id=str(i), street=f"{i} Some St")
+
+    fetcher = Fetcher(user_agent="t", min_delay=0, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    monkeypatch.setitem(runmod.SCRAPERS, "krg", Fake)
+    run = runmod.crawl_source("krg", fetcher=fetcher)
+    assert run.redirects == 3 and run.seen == 3

@@ -30,6 +30,7 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
         session.refresh(run)
         started = run.started_at
         counts = {"seen": 0, "created": 0, "updated": 0, "price_changes": 0}
+        redirects_before = getattr(fetcher, "redirects", 0)
         try:
             for raw in scraper.scrape():
                 try:
@@ -64,6 +65,10 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
             if own:
                 fetcher.close()
         run.errors = scraper.errors[:200]
+        counts["redirects"] = getattr(fetcher, "redirects", 0) - redirects_before
+        if counts["redirects"]:
+            log.warning("%s: followed %d redirect(s); its URLs may need updating to the canonical ones",
+                        name, counts["redirects"])
         for field, value in counts.items():
             setattr(run, field, value)
         run.finished_at = utcnow()
