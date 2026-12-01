@@ -23,7 +23,11 @@ Off-Campus & Commuter Student Services about a sanctioned feed as well.
 
 The crawler identifies itself (`PartlyBot/0.1`, set `PARTLY_USER_AGENT` to add a contact
 URL/email), honours robots.txt and `Crawl-delay`, waits ≥2 s between requests to a
-host, and backs off on 429/5xx.
+host, and backs off on 429/5xx (honouring `Retry-After`). Redirects are followed by the
+crawler itself, not the HTTP client, so every hop is checked against the target's
+robots.txt and spaced like any other request. Each crawl records how many redirects it
+followed (`redirects` in `/api/meta` and the CLI output); a non-zero count usually means a
+scraper's URLs have drifted from the site's canonical ones and should be updated.
 
 ### Run it
 
