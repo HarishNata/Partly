@@ -200,25 +200,40 @@ def test_up_front_check_is_cached_only_when_pinned(monkeypatch, mode, lookups):
 
 
 @pytest.mark.parametrize("n_ips,timeout,expected", [
-    (1, 30.0, 30.0),   # a single address keeps the whole timeout
-    (3, 30.0, 10.0),   # split evenly
-    (20, 30.0, 3.0),   # but never below the floor
-    (4, 2.0, 2.0),     # nor above the caller's own timeout
-    (3, None, None),   # no timeout stays no timeout
+    (1, 30.0, [30.0]),                 # a single address keeps the whole timeout
+    (3, 30.0, [10.0, 10.0, 10.0]),     # split evenly
+    (20, 30.0, [3.0] * 10),            # floor of 3 s, but the total budget stops it at 30 s
+    (4, 2.0, [2.0]),                   # a short timeout is the budget for everything
+    (3, 7.0, [3.0, 3.0, 1.0]),         # the last attempt gets only what's left
+    (3, None, [None, None, None]),     # no timeout stays no timeout
 ])
 def test_connect_timeout_is_shared_across_addresses(monkeypatch, n_ips, timeout, expected):
     import httpcore
 
+    clock = {"t": 0.0}
+    monkeypatch.setattr(base.time, "monotonic", lambda: clock["t"])
     monkeypatch.setattr(base, "_resolve", lambda h: [f"93.184.216.{i + 1}" for i in range(n_ips)])
     timeouts = []
 
-    class Down:
+    class Slow:
         def connect_tcp(self, ip, port, timeout=None, **kw):
             timeouts.append(timeout)
+            clock["t"] += timeout or 0  # each attempt uses its whole timeout before failing
             raise httpcore.ConnectTimeout("slow")
 
     backend = base._GuardedBackend()
-    backend._inner = Down()
+    backend._inner = Slow()
     with pytest.raises(httpcore.ConnectTimeout):
         backend.connect_tcp("multi.test", 443, timeout=timeout)
-    assert timeouts == [expected] * n_ips
+    assert timeouts == pytest.approx(expected) if timeout else timeouts == expected
+    if timeout is not None:
+        assert sum(timeouts) <= timeout + 1e-9  # the caller's timeout bounds the whole sequence
+
+
+def test_connect_with_no_time_left_raises_timeout(monkeypatch):
+    import httpcore
+
+    monkeypatch.setattr(base, "_resolve", lambda h: ["93.184.216.1"])
+    backend = base._GuardedBackend()
+    with pytest.raises(httpcore.ConnectTimeout):
+        backend.connect_tcp("multi.test", 443, timeout=0)

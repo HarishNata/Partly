@@ -133,22 +133,31 @@ class _GuardedBackend(httpcore.NetworkBackend):
     def __init__(self):
         self._inner = httpcore.SyncBackend()
 
-    # With several addresses, each gets a share of the connect timeout (but at least this
-    # long), so a host with dead addresses fails in about one timeout, not one per address.
+    # With several addresses, each attempt gets an equal share of the connect timeout, but at
+    # least this long: about one SYN retransmission on a slow link, so a reachable address
+    # isn't cut off just because the host lists many. The whole sequence stays within the
+    # caller's timeout (a deadline), so later addresses may get less or be skipped.
     MIN_ATTEMPT_TIMEOUT = 3.0
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         ips = safe_addresses(host)  # all checked; try each, like a normal client would
-        per_attempt = timeout
-        if timeout is not None and len(ips) > 1:
-            per_attempt = max(timeout / len(ips), min(self.MIN_ATTEMPT_TIMEOUT, timeout))
+        deadline = None if timeout is None else time.monotonic() + timeout
+        share = None if timeout is None else max(timeout / len(ips), min(self.MIN_ATTEMPT_TIMEOUT, timeout))
         last_error = None
         for ip in ips:
+            attempt_timeout = None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                attempt_timeout = min(share, remaining)
             try:
-                return self._inner.connect_tcp(ip, port, timeout=per_attempt, local_address=local_address,
+                return self._inner.connect_tcp(ip, port, timeout=attempt_timeout, local_address=local_address,
                                                socket_options=socket_options)
             except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
                 last_error = e
+        if last_error is None:  # deadline passed before any attempt (timeout <= 0)
+            raise httpcore.ConnectTimeout(f"connect to {host} timed out")
         raise last_error
 
     def connect_unix_socket(self, path, timeout=None, socket_options=None):
