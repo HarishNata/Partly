@@ -87,9 +87,9 @@ def _clear_proxy_env(monkeypatch):
 def test_default_client_pins_connections(monkeypatch):
     """Guards the private httpx attribute the pinning relies on."""
     _clear_proxy_env(monkeypatch)
-    client = base._default_client("t")
-    transport = client._transport
-    assert isinstance(transport._pool._network_backend, base._GuardedBackend)
+    client, mode = base._default_client("t")
+    assert mode == "pinned"
+    assert type(client._transport._pool._network_backend) is base._GuardedBackend
 
 
 def test_dns_rebinding_is_blocked_at_connect_time(monkeypatch):
@@ -107,14 +107,14 @@ def test_dns_rebinding_is_blocked_at_connect_time(monkeypatch):
 def test_proxied_client_skips_pinning_but_keeps_checks(monkeypatch):
     _clear_proxy_env(monkeypatch)
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
-    client = base._default_client("t")
-    assert not isinstance(getattr(client._transport, "_pool", None) and client._transport._pool._network_backend,
-                          base._GuardedBackend)
+    client, mode = base._default_client("t")
+    assert mode == "proxied"
+    assert type(client._transport._pool._network_backend) is not base._GuardedBackend
     with pytest.raises(UnsafeTarget):  # the up-front check still applies behind a proxy
         Fetcher(user_agent="t", min_delay=0, client=client).get("http://169.254.169.254/")
 
 
-def test_crawl_sets_the_scrapers_allowlist(monkeypatch):
+def test_crawl_sets_the_scrapers_allowlist(db, monkeypatch):  # db: never touch a real database
     from partly.pipeline import run as runmod
     from partly.scrapers.registry import SCRAPERS
 
@@ -130,3 +130,70 @@ def test_crawl_sets_the_scrapers_allowlist(monkeypatch):
         with pytest.raises(RuntimeError):
             runmod.crawl_source(name)
         assert seen["allowed_hosts"] == cls.allowed_hosts and cls.allowed_hosts
+
+
+
+# ---- IPv6 addresses that carry an IPv4 address ---------------------------------------
+
+@pytest.mark.parametrize("ip,public", [
+    ("64:ff9b::a9fe:a9fe", False),     # NAT64 -> 169.254.169.254 (cloud metadata)
+    ("64:ff9b::7f00:1", False),        # NAT64 -> 127.0.0.1
+    ("64:ff9b::a00:1", False),         # NAT64 -> 10.0.0.1
+    ("64:ff9b::808:808", True),        # NAT64 -> 8.8.8.8: legitimate on IPv6-only networks
+    ("::a9fe:a9fe", False),            # deprecated IPv4-compatible -> 169.254.169.254
+    ("::ffff:a9fe:a9fe", False),       # IPv4-mapped
+    ("64:ff9b:1::a9fe:a9fe", False),   # local-use NAT64 prefix
+    ("2002:a9fe:a9fe::", False),       # 6to4
+    ("2606:4700:4700::1111", True),    # ordinary public IPv6
+])
+def test_embedded_ipv4_is_judged_by_the_ipv4_address(ip, public):
+    assert base._is_public(ip) is public
+
+
+# ---- pinned connections try every checked address ---------------------------------
+
+def test_pinned_connect_falls_back_to_the_next_address(monkeypatch):
+    import httpcore
+
+    monkeypatch.setattr(base, "_resolve", lambda h: ["93.184.216.34", "93.184.216.35"])
+    tried = []
+
+    class FakeInner:
+        def connect_tcp(self, ip, port, **kw):
+            tried.append(ip)
+            if ip.endswith(".34"):
+                raise httpcore.ConnectError("unreachable")
+            return "stream"
+
+    backend = base._GuardedBackend()
+    backend._inner = FakeInner()
+    assert backend.connect_tcp("multi.test", 443) == "stream"
+    assert tried == ["93.184.216.34", "93.184.216.35"]
+
+
+def test_pinned_connect_raises_last_error_when_all_fail(monkeypatch):
+    import httpcore
+
+    monkeypatch.setattr(base, "_resolve", lambda h: ["93.184.216.34", "93.184.216.35"])
+
+    class Down:
+        def connect_tcp(self, ip, port, **kw):
+            raise httpcore.ConnectError(f"{ip} down")
+
+    backend = base._GuardedBackend()
+    backend._inner = Down()
+    with pytest.raises(httpcore.ConnectError, match="35 down"):
+        backend.connect_tcp("multi.test", 443)
+
+
+# ---- up-front check caching: only when connections are pinned ---------------------
+
+@pytest.mark.parametrize("mode,lookups", [("pinned", 1), ("proxied", 3), ("custom", 3)])
+def test_up_front_check_is_cached_only_when_pinned(monkeypatch, mode, lookups):
+    calls = []
+    monkeypatch.setattr(base, "_resolve", lambda h: calls.append(h) or ["93.184.216.34"])
+    f = fetcher_for({}, [])
+    f.connection_mode = mode
+    for _ in range(3):
+        f._check_target("https://x.test/page")
+    assert len(calls) == lookups

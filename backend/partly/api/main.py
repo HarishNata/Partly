@@ -205,7 +205,7 @@ def meta(session: Session = Depends(get_session)):
             "label": LABELS[name], "status": r.status, "started_at": r.started_at.isoformat(),
             "finished_at": r.finished_at.isoformat() if r.finished_at else None, "seen": r.seen,
             "created": r.created, "price_changes": r.price_changes, "deactivated": r.deactivated,
-            "redirects": r.redirects,
+            "redirects": r.redirects, "connection_mode": r.connection_mode,
             "errors": len(r.errors or []),
         }
     units = session.exec(select(Unit).where(Unit.active == True)).all()  # noqa: E712

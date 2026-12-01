@@ -381,3 +381,22 @@ def test_redirect_log_level_depends_on_share(db, monkeypatch, caplog, redirectin
         runmod.crawl_source("krg", fetcher=fetcher)
     msgs = [r for r in caplog.records if "were redirects" in r.getMessage()]
     assert len(msgs) == 1 and msgs[0].levelname == level
+
+
+
+def test_crawl_run_records_connection_mode(db, monkeypatch):
+    import httpx
+
+    from partly.pipeline import run as runmod
+    from partly.scrapers.base import BaseScraper, Fetcher
+
+    class Fake(BaseScraper):
+        name = "krg"
+
+        def scrape(self):
+            yield raw(source="krg", source_id="1", street="1 A St")
+
+    monkeypatch.setitem(runmod.SCRAPERS, "krg", Fake)
+    custom = Fetcher(user_agent="t", min_delay=0, client=httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(404))))
+    assert runmod.crawl_source("krg", fetcher=custom).connection_mode == "custom"

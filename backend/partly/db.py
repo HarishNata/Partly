@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -56,7 +57,7 @@ def _column_ddl(table, col, dialect) -> str:
     # Only literals that are unambiguous in SQL: no quoting rules, no dialect formats.
     if isinstance(default, bool):
         literal = "1" if default else "0"
-    elif isinstance(default, (int, float)):
+    elif isinstance(default, int) or (isinstance(default, float) and math.isfinite(default)):
         literal = repr(default)
     else:
         raise SchemaUpgradeError(

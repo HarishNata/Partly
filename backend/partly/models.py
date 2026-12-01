@@ -116,4 +116,6 @@ class CrawlRun(SQLModel, table=True):
     # Redirect hops followed. Above 0 usually means a scraper's URLs drifted from the site's
     # canonical ones (each costs an extra request): update the scraper.
     redirects: int = 0
+    # How target addresses were protected this run: pinned | proxied | custom (see Fetcher).
+    connection_mode: Optional[str] = None
     errors: list = Field(default_factory=list, sa_column=Column(JSON))

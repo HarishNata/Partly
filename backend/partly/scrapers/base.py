@@ -88,10 +88,28 @@ def _resolve(host: str) -> list[str]:
     return list(dict.fromkeys(info[4][0] for info in infos))
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")      # RFC 6052 well-known NAT64 prefix
+_V4_COMPAT = ipaddress.ip_network("::/96")          # deprecated IPv4-compatible addresses
+
+
+def _embedded_v4(addr: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    """The IPv4 address an IPv6 address stands for, where the network will route it there.
+
+    Python's is_global judges these by the IPv6 range alone, so e.g. 64:ff9b::a9fe:a9fe
+    ("global") reaches 169.254.169.254 on a NAT64 network. Other embeddings (6to4, Teredo,
+    64:ff9b:1::/48) are already reported non-global and stay refused.
+    """
+    if addr.ipv4_mapped:
+        return addr.ipv4_mapped
+    if addr in _NAT64 or addr in _V4_COMPAT:
+        return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+    return None
+
+
 def _is_public(ip: str) -> bool:
     addr = ipaddress.ip_address(ip.split("%", 1)[0])
-    if addr.version == 6 and addr.ipv4_mapped:  # ::ffff:127.0.0.1 is loopback, not "global v6"
-        addr = addr.ipv4_mapped
+    if addr.version == 6:
+        addr = _embedded_v4(addr) or addr
     return addr.is_global and not addr.is_multicast
 
 
@@ -116,9 +134,14 @@ class _GuardedBackend(httpcore.NetworkBackend):
         self._inner = httpcore.SyncBackend()
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        ip = safe_addresses(host)[0]
-        return self._inner.connect_tcp(ip, port, timeout=timeout, local_address=local_address,
-                                       socket_options=socket_options)
+        last_error = None
+        for ip in safe_addresses(host):  # all checked; try each, like a normal client would
+            try:
+                return self._inner.connect_tcp(ip, port, timeout=timeout, local_address=local_address,
+                                               socket_options=socket_options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
+                last_error = e
+        raise last_error
 
     def connect_unix_socket(self, path, timeout=None, socket_options=None):
         raise UnsafeTarget("unix sockets are not allowed")
@@ -132,7 +155,8 @@ def _env_proxy() -> bool:
                                            "ALL_PROXY", "all_proxy"))
 
 
-def _default_client(user_agent: str) -> httpx.Client:
+def _default_client(user_agent: str) -> tuple[httpx.Client, str]:
+    """Build the crawler's client; also returns the connection mode ("pinned" or "proxied")."""
     common = dict(headers={"User-Agent": user_agent, "Accept-Language": "en-US"}, timeout=30.0,
                   follow_redirects=False)
     if _env_proxy():
@@ -140,12 +164,12 @@ def _default_client(user_agent: str) -> httpx.Client:
         # every hop is still checked up front (Fetcher._check_target), and the proxy/egress
         # firewall should block private and metadata ranges.
         log.info("HTTP proxy configured: target IPs are checked before each request, not pinned")
-        return httpx.Client(**common)
+        return httpx.Client(**common), "proxied"
     transport = httpx.HTTPTransport()
     # httpx has no public hook for the network backend; this attribute is covered by
-    # tests/test_fetcher.py::test_default_client_pins_connections (fails if httpx changes it).
+    # tests/test_ssrf.py::test_default_client_pins_connections (fails if httpx changes it).
     transport._pool._network_backend = _GuardedBackend()
-    return httpx.Client(transport=transport, **common)
+    return httpx.Client(transport=transport, **common), "pinned"
 
 
 class Fetcher:
@@ -161,11 +185,17 @@ class Fetcher:
         self.user_agent = user_agent or settings.user_agent
         self.min_delay = settings.min_delay if min_delay is None else min_delay
         self.max_retries = max_retries
-        self.client = client or _default_client(self.user_agent)
+        # How target addresses are protected: "pinned" (re-checked at connect time), "proxied"
+        # (checked up front; the proxy connects), or "custom" (caller's client: up front only).
+        if client is not None:
+            self.client, self.connection_mode = client, "custom"
+        else:
+            self.client, self.connection_mode = _default_client(self.user_agent)
         # Domains requests may go to (a host matches its domain and any subdomain). None = any
         # public host. crawl_source() sets it from the scraper's `allowed_hosts`.
         self.allowed_hosts: set[str] | None = {h.lower() for h in allowed_hosts} if allowed_hosts else None
         self.requests = 0  # HTTP requests sent (pages and robots.txt)
+        self._checked_hosts: set[str] = set()  # hosts that passed the up-front address check
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
         self._last: dict[str, float] = {}
         self._unavailable: set[str] = set()
@@ -212,7 +242,12 @@ class Fetcher:
             raise UnsafeTarget(f"no host in {url}")
         if not self._host_allowed(host):
             raise UnsafeTarget(f"{host} is outside this scraper's allowed hosts {sorted(self.allowed_hosts)}")
-        safe_addresses(host)
+        # Cache only when pinned: the connection re-checks anyway. Otherwise this check is the
+        # only protection, so it runs every time (a cache would widen the DNS-rebinding window).
+        if host not in self._checked_hosts:
+            safe_addresses(host)
+            if self.connection_mode == "pinned":
+                self._checked_hosts.add(host)
 
     @staticmethod
     def _is_hop(r: httpx.Response) -> bool:

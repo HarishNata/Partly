@@ -43,10 +43,14 @@ def test_upgrade_refuses_unsafe_defaults():
     assert _column_ddl(t, t.c.ok, d).endswith("NOT NULL DEFAULT 0")
     t = _table_with(sa.Column("flag", sa.Boolean, nullable=False, default=True))
     assert _column_ddl(t, t.c.flag, d).endswith("NOT NULL DEFAULT 1")
+    t = _table_with(sa.Column("ratio", sa.Float, nullable=False, default=0.5))
+    assert _column_ddl(t, t.c.ratio, d).endswith("NOT NULL DEFAULT 0.5")
     t = _table_with(sa.Column("opt", sa.String, nullable=True))
     assert "NOT NULL" not in _column_ddl(t, t.c.opt, d)
     for col in (sa.Column("s", sa.String, nullable=False, default="it's"),  # quoting hazard
-                sa.Column("req", sa.String, nullable=False)):               # required, no default
+                sa.Column("req", sa.String, nullable=False),                # required, no default
+                sa.Column("inf", sa.Float, nullable=False, default=float("inf")),  # not valid SQL
+                sa.Column("nan", sa.Float, nullable=False, default=float("nan"))):
         t = _table_with(col)
         with pytest.raises(SchemaUpgradeError):
             _column_ddl(t, col, d)

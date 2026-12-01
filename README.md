@@ -38,7 +38,10 @@ ranges. On direct connections the address is also re-checked and pinned at conne
 so DNS can't swap in an internal address after the check. Behind an HTTP proxy
 (`HTTPS_PROXY`), the proxy opens the connections, so only the up-front check applies:
 configure the proxy or egress firewall to block private and metadata ranges too. The
-up-front check needs local DNS; a host that can't be resolved locally is refused.
+up-front check needs local DNS; a host that can't be resolved locally is refused. IPv6
+addresses that carry an IPv4 address (IPv4-mapped, NAT64 `64:ff9b::/96`, IPv4-compatible)
+are judged by that IPv4 address. Each crawl records which protection applied
+(`connection_mode`: `pinned`, `proxied` or `custom`) in `/api/meta`.
 
 ### Run it
 

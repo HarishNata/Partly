@@ -81,6 +81,7 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
                     "; update the scraper's URLs to the canonical ones" if level == logging.WARNING else "")
         for field, value in counts.items():
             setattr(run, field, value)
+        run.connection_mode = getattr(fetcher, "connection_mode", None)
         run.finished_at = utcnow()
         session.add(run)
         session.commit()

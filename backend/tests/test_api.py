@@ -90,9 +90,10 @@ def test_meta(client):
 def test_meta_reports_redirects(client, db):
     from partly.models import CrawlRun
 
-    db.add(CrawlRun(source="krg", status="ok", seen=12, redirects=12))
+    db.add(CrawlRun(source="krg", status="ok", seen=12, redirects=12, connection_mode="pinned"))
     db.commit()
-    assert client.get("/api/meta").json()["sources"]["krg"]["redirects"] == 12
+    krg = client.get("/api/meta").json()["sources"]["krg"]
+    assert krg["redirects"] == 12 and krg["connection_mode"] == "pinned"
 
 
 def test_frontend_served(client):
