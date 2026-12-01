@@ -321,3 +321,88 @@ def test_skipped_addresses_are_logged(monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG, logger="partly.scrapers.base"), pytest.raises(httpcore.ConnectTimeout):
         backend.connect_tcp("many.test", 443, timeout=30.0)
     assert any("deadline reached after 10 of 20 addresses" in r.getMessage() for r in caplog.records)
+
+
+# ---- DNS threads, slots and failure memory ---------------------------------------
+
+def test_stalled_lookup_does_not_delay_process_exit(tmp_path):
+    """Regression: pool workers weren't daemon threads, so exit waited for the resolver."""
+    import subprocess
+    import sys
+    import time as real_time
+    from pathlib import Path
+
+    script = tmp_path / "probe.py"
+    script.write_text(
+        "import sys, time\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent.parent)!r})\n"
+        "from partly.scrapers import base\n"
+        "base._resolve = lambda h: (time.sleep(5), ['93.184.216.34'])[1]\n"
+        "try:\n"
+        "    base.safe_addresses('stall.test', timeout=0.2)\n"
+        "except base.UnsafeTarget:\n"
+        "    print('gave up')\n")
+    started = real_time.monotonic()
+    out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=30)
+    assert out.stdout.strip() == "gave up"
+    assert real_time.monotonic() - started < 3.0  # not the resolver's 5 s
+
+
+def test_busy_slots_give_a_clear_error_and_free_up(monkeypatch):
+    import threading
+
+    release = threading.Event()
+    real = base._resolve
+    monkeypatch.setattr(base, "_resolve",
+                        lambda h: (release.wait(10), ["93.184.216.34"])[1] if h.startswith("stall") else real(h))
+    try:
+        for i in range(base.DNS_MAX_CONCURRENT):  # occupy every slot with a stalled lookup
+            with pytest.raises(UnsafeTarget):
+                base.safe_addresses(f"stall{i}.test", timeout=0.05)
+        with pytest.raises(UnsafeTarget, match="slots are busy"):
+            base.safe_addresses("healthy.test", timeout=0.2)
+    finally:
+        release.set()
+    deadline = __import__("time").monotonic() + 5
+    while __import__("time").monotonic() < deadline:  # slots come back once the resolver returns
+        try:
+            assert base.safe_addresses("healthy.test", timeout=1.0) == ["93.184.216.34"]
+            break
+        except UnsafeTarget:
+            pass
+    else:
+        pytest.fail("DNS slots were not released")
+
+
+def test_connect_without_timeout_still_bounds_the_lookup(monkeypatch):
+    import time as real_time
+
+    import httpcore
+
+    _stalling_resolver(monkeypatch, 3.0)
+    monkeypatch.setattr(base, "DNS_TIMEOUT", 0.2)
+    started = real_time.monotonic()
+    with pytest.raises(httpcore.ConnectTimeout):
+        base._GuardedBackend().connect_tcp("slow-dns.test", 443, timeout=None)
+    assert real_time.monotonic() - started < 1.5
+
+
+def test_failed_host_is_remembered_for_the_run(monkeypatch):
+    calls = []
+
+    def resolve(host):
+        calls.append(host)
+        raise OSError("SERVFAIL")
+
+    monkeypatch.setattr(base, "_resolve", resolve)
+    f = fetcher_for({}, [])
+    for _ in range(3):
+        with pytest.raises(UnsafeTarget):
+            f._check_target("https://down.test/page")
+    assert calls == ["down.test"]  # one lookup, not one per page
+    with pytest.raises(UnsafeTarget, match="refused earlier this run"):
+        f._check_target("https://down.test/other")
+    g = fetcher_for({}, [])  # a new run (new Fetcher) tries again
+    with pytest.raises(UnsafeTarget):
+        g._check_target("https://down.test/page")
+    assert calls == ["down.test", "down.test"]

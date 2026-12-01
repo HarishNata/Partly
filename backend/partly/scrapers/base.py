@@ -1,11 +1,12 @@
 """Shared scraper plumbing: the RawListing shape every scraper emits, and a polite fetcher."""
 from __future__ import annotations
 
-import concurrent.futures
 import ipaddress
 import logging
 import os
+import queue
 import socket
+import threading
 import time
 import urllib.robotparser
 from abc import ABC, abstractmethod
@@ -114,37 +115,57 @@ def _is_public(ip: str) -> bool:
     return addr.is_global and not addr.is_multicast
 
 
-DNS_TIMEOUT = 10.0  # seconds for the up-front check; connections use their own deadline
-# getaddrinfo() has no timeout, so lookups run here and are waited on with one. A lookup that
-# stalls keeps its worker until the system resolver gives up; the pool is small and bounded.
-_dns_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="partly-dns")
+DNS_TIMEOUT = 10.0  # seconds; the default limit for any lookup (connections may use less)
+DNS_MAX_CONCURRENT = 4
+# getaddrinfo() has no timeout, so each lookup runs on its own *daemon* thread and is waited on
+# with one. Daemon threads never delay process exit; a lookup that stalls just keeps its thread
+# (and one of these slots) until the system resolver gives up, so stalls can't pile up.
+_dns_slots = threading.BoundedSemaphore(DNS_MAX_CONCURRENT)
 
 
 class DNSTimeout(OSError):
     pass
 
 
-def _resolve_within(host: str, timeout: float | None) -> list[str]:
-    if timeout is None:
-        return _resolve(host)
+def _resolve_within(host: str, timeout: float) -> list[str]:
     if timeout <= 0:
         raise DNSTimeout(f"no time left to resolve {host}")
-    future = _dns_pool.submit(_resolve, host)
+    started = time.monotonic()
+    if not _dns_slots.acquire(timeout=timeout):
+        raise DNSTimeout(f"could not resolve {host}: all {DNS_MAX_CONCURRENT} DNS lookup slots are busy "
+                         "with stalled lookups")
+    result: queue.Queue = queue.Queue(maxsize=1)
+
+    def work():
+        try:
+            result.put((True, _resolve(host)))
+        except BaseException as e:  # handed to the waiting caller
+            result.put((False, e))
+        finally:
+            _dns_slots.release()
+
+    threading.Thread(target=work, name=f"partly-dns-{host}", daemon=True).start()
     try:
-        return future.result(timeout=timeout)
-    except concurrent.futures.TimeoutError:
-        future.cancel()
+        ok, value = result.get(timeout=max(timeout - (time.monotonic() - started), 0.0))
+    except queue.Empty:
         raise DNSTimeout(f"resolving {host} took longer than {timeout:.1f}s") from None
+    if ok:
+        return value
+    raise value
 
 
-_DEFAULT = object()
+class _Unset:
+    """Marker for "use the current DNS_TIMEOUT"."""
 
 
-def safe_addresses(host: str, timeout: float | None | object = _DEFAULT) -> list[str]:
-    """Resolve `host` (within `timeout`, default DNS_TIMEOUT read at call time); raise
+_UNSET = _Unset()
+
+
+def safe_addresses(host: str, timeout: float | _Unset = _UNSET) -> list[str]:
+    """Resolve `host` within `timeout` seconds (default: DNS_TIMEOUT, read at call time); raise
     UnsafeTarget unless every address is public. A lookup that fails or times out raises
     UnsafeTarget too (DNSTimeout is the cause)."""
-    if timeout is _DEFAULT:
+    if isinstance(timeout, _Unset):
         timeout = DNS_TIMEOUT
     try:
         ips = _resolve_within(host, timeout)
@@ -174,7 +195,8 @@ class _GuardedBackend(httpcore.NetworkBackend):
         # The deadline covers the DNS lookup too, so a stalled resolver can't exceed `timeout`.
         deadline = None if timeout is None else time.monotonic() + timeout
         try:
-            ips = safe_addresses(host, timeout=timeout)  # all checked; try each, like a normal client
+            # No connect timeout from the caller still means a bounded lookup.
+            ips = safe_addresses(host, timeout=DNS_TIMEOUT if timeout is None else timeout)
         except UnsafeTarget as e:
             if isinstance(e.__cause__, DNSTimeout):  # a timeout, not a refusal: let callers retry
                 raise httpcore.ConnectTimeout(str(e.__cause__)) from e
@@ -253,6 +275,9 @@ class Fetcher:
         self.allowed_hosts: set[str] | None = {h.lower() for h in allowed_hosts} if allowed_hosts else None
         self.requests = 0  # HTTP requests sent (pages and robots.txt)
         self._checked_hosts: set[str] = set()  # hosts that passed the up-front address check
+        # Hosts that failed it (unsafe, unresolvable, or DNS timed out): refused for the rest of
+        # the run, so a DNS outage mid-crawl costs one timeout per host, not one per page.
+        self._refused_hosts: dict[str, str] = {}
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
         self._last: dict[str, float] = {}
         self._unavailable: set[str] = set()
@@ -303,8 +328,14 @@ class Fetcher:
         # below is cached, and only when pinned: the connection re-resolves and re-checks anyway.
         # Otherwise this lookup is the only protection, so it runs every time (a cache would
         # widen the DNS-rebinding window).
+        if host in self._refused_hosts:  # don't wait on a failing resolver again this run
+            raise UnsafeTarget(f"{host}: refused earlier this run ({self._refused_hosts[host]})")
         if host not in self._checked_hosts:
-            safe_addresses(host)
+            try:
+                safe_addresses(host)
+            except UnsafeTarget as e:
+                self._refused_hosts[host] = str(e)
+                raise
             if self.connection_mode == "pinned":
                 self._checked_hosts.add(host)
 
