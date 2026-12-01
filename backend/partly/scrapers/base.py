@@ -133,11 +133,19 @@ class _GuardedBackend(httpcore.NetworkBackend):
     def __init__(self):
         self._inner = httpcore.SyncBackend()
 
+    # With several addresses, each gets a share of the connect timeout (but at least this
+    # long), so a host with dead addresses fails in about one timeout, not one per address.
+    MIN_ATTEMPT_TIMEOUT = 3.0
+
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        ips = safe_addresses(host)  # all checked; try each, like a normal client would
+        per_attempt = timeout
+        if timeout is not None and len(ips) > 1:
+            per_attempt = max(timeout / len(ips), min(self.MIN_ATTEMPT_TIMEOUT, timeout))
         last_error = None
-        for ip in safe_addresses(host):  # all checked; try each, like a normal client would
+        for ip in ips:
             try:
-                return self._inner.connect_tcp(ip, port, timeout=timeout, local_address=local_address,
+                return self._inner.connect_tcp(ip, port, timeout=per_attempt, local_address=local_address,
                                                socket_options=socket_options)
             except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
                 last_error = e
@@ -242,8 +250,10 @@ class Fetcher:
             raise UnsafeTarget(f"no host in {url}")
         if not self._host_allowed(host):
             raise UnsafeTarget(f"{host} is outside this scraper's allowed hosts {sorted(self.allowed_hosts)}")
-        # Cache only when pinned: the connection re-checks anyway. Otherwise this check is the
-        # only protection, so it runs every time (a cache would widen the DNS-rebinding window).
+        # The scheme, downgrade and allowlist checks above run every time. Only the DNS lookup
+        # below is cached, and only when pinned: the connection re-resolves and re-checks anyway.
+        # Otherwise this lookup is the only protection, so it runs every time (a cache would
+        # widen the DNS-rebinding window).
         if host not in self._checked_hosts:
             safe_addresses(host)
             if self.connection_mode == "pinned":

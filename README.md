@@ -40,8 +40,11 @@ so DNS can't swap in an internal address after the check. Behind an HTTP proxy
 configure the proxy or egress firewall to block private and metadata ranges too. The
 up-front check needs local DNS; a host that can't be resolved locally is refused. IPv6
 addresses that carry an IPv4 address (IPv4-mapped, NAT64 `64:ff9b::/96`, IPv4-compatible)
-are judged by that IPv4 address. Each crawl records which protection applied
-(`connection_mode`: `pinned`, `proxied` or `custom`) in `/api/meta`.
+are judged by that IPv4 address. A network may instead use its own NAT64 prefix; addresses
+under it look like ordinary public IPv6, so no client-side check can recognise them. On such
+networks, have the firewall also block private and metadata IPv4 ranges reached through the
+NAT64 gateway. Each crawl records which protection applied (`connection_mode`: `pinned`,
+`proxied` or `custom`) in `/api/meta`.
 
 ### Run it
 
@@ -89,4 +92,6 @@ Opening `frontend/index.html` without the API still works: it falls back to mock
   `max_commute` + `mode` (walk|bike|drive), `available_by`, `source`, `q`,
   `include_unavailable`; `sort` = rent|rent_pp|commute|newest; `limit`/`offset`.
 - `GET /api/listings/{id}`: one unit with all sources and price history.
-- `GET /api/meta`: market, destination, last crawl per source, counts.
+- `GET /api/meta`: market, destination, last crawl per source, counts. Each source's last
+  crawl includes `redirects` and `connection_mode`; `connection_mode` is `null` for crawls
+  recorded before it existed, meaning "unknown", not "unprotected".

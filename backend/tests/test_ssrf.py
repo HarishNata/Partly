@@ -197,3 +197,28 @@ def test_up_front_check_is_cached_only_when_pinned(monkeypatch, mode, lookups):
     for _ in range(3):
         f._check_target("https://x.test/page")
     assert len(calls) == lookups
+
+
+@pytest.mark.parametrize("n_ips,timeout,expected", [
+    (1, 30.0, 30.0),   # a single address keeps the whole timeout
+    (3, 30.0, 10.0),   # split evenly
+    (20, 30.0, 3.0),   # but never below the floor
+    (4, 2.0, 2.0),     # nor above the caller's own timeout
+    (3, None, None),   # no timeout stays no timeout
+])
+def test_connect_timeout_is_shared_across_addresses(monkeypatch, n_ips, timeout, expected):
+    import httpcore
+
+    monkeypatch.setattr(base, "_resolve", lambda h: [f"93.184.216.{i + 1}" for i in range(n_ips)])
+    timeouts = []
+
+    class Down:
+        def connect_tcp(self, ip, port, timeout=None, **kw):
+            timeouts.append(timeout)
+            raise httpcore.ConnectTimeout("slow")
+
+    backend = base._GuardedBackend()
+    backend._inner = Down()
+    with pytest.raises(httpcore.ConnectTimeout):
+        backend.connect_tcp("multi.test", 443, timeout=timeout)
+    assert timeouts == [expected] * n_ips
