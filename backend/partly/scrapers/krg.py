@@ -1,7 +1,7 @@
 """Kohr Royer Griffith (krgre.com) campus rentals.
 
 ``/campus-rentals/`` renders every unit server-side with ``data-*`` attributes
-(address, beds, baths, rent, availability, main image). ``/unit-details?unitid=N``
+(address, beds, baths, rent, availability, main image). ``/unit-details/?unitid=N``
 adds amenities and the leasing contact. robots.txt allows everything.
 """
 from __future__ import annotations
@@ -18,7 +18,8 @@ from .base import BaseScraper, RawLandlord, RawListing
 
 BASE = "https://krgre.com"
 LIST_URL = BASE + "/campus-rentals/"
-DETAIL_URL = BASE + "/unit-details?unitid={id}"
+# Trailing slash matters: without it every detail fetch is a 301 plus a second request.
+DETAIL_URL = BASE + "/unit-details/?unitid={id}"
 
 
 def parse_list_page(html: str) -> list[dict]:
@@ -26,7 +27,7 @@ def parse_list_page(html: str) -> list[dict]:
     units = []
     for box in tree.css("div.unit-container"):
         left = box.css_first("div.col-left")
-        details = box.css_first("a[href*='unit-details?unitid=']")
+        details = box.css_first("a[href*='unit-details'][href*='unitid=']")  # with or without the slash
         if not left or not details:
             continue
         m = re.search(r"unitid=(\d+)", details.attributes.get("href") or "")

@@ -91,6 +91,7 @@ class TestKrg:
         d = krg.parse_detail(fixture("krg/unit_1790.html"))
         assert d["email"] == "campus@krgre.com" and d["phone"] == "614-291-8000"
         r = krg.build_listing(u, d)
+        assert r.url == "https://krgre.com/unit-details/?unitid=1790"  # canonical: no 301 per fetch
         assert r.street == "2240 Neil Avenue" and r.zip == "43201"
         assert r.rent == 4600 and r.beds == 5 and r.baths == 3.5
         assert "Dishwasher" in r.amenities
@@ -125,3 +126,8 @@ def test_osu_detail_404_is_not_an_error():
     s = osu_offcampus.OsuOffCampusScraper(f, max_pages=1)
     out = list(s.scrape())
     assert len(out) == 11 and s.gone == ["20227"] and s.errors == []
+
+
+def test_krg_links_with_trailing_slash_still_parse():
+    html = fixture("krg/campus_rentals.html").replace("/unit-details?unitid=", "/unit-details/?unitid=")
+    assert len(krg.parse_list_page(html)) == 12
