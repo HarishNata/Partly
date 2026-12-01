@@ -1,3 +1,4 @@
+import pytest
 from datetime import date, timedelta
 
 from sqlmodel import select
@@ -346,3 +347,37 @@ def test_crawl_run_records_redirects(db, monkeypatch):
     monkeypatch.setitem(runmod.SCRAPERS, "krg", Fake)
     run = runmod.crawl_source("krg", fetcher=fetcher)
     assert run.redirects == 3 and run.seen == 3
+
+
+@pytest.mark.parametrize("redirecting,total,level", [(3, 3, "WARNING"), (1, 20, "INFO")])
+def test_redirect_log_level_depends_on_share(db, monkeypatch, caplog, redirecting, total, level):
+    import logging
+
+    import httpx
+
+    from partly.pipeline import run as runmod
+    from partly.scrapers.base import BaseScraper, Fetcher
+
+    def handler(req):
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if req.url.path.startswith("/r"):
+            return httpx.Response(301, headers={"Location": "/ok" + req.url.path})
+        return httpx.Response(200, text="ok")
+
+    class Fake(BaseScraper):
+        name = "krg"
+
+        def scrape(self):
+            for i in range(total - redirecting):
+                self.fetcher.get(f"https://x.test/p{i}")
+            for i in range(redirecting):
+                self.fetcher.get(f"https://x.test/r{i}")
+            yield raw(source="krg", source_id="1", street="1 A St")
+
+    fetcher = Fetcher(user_agent="t", min_delay=0, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    monkeypatch.setitem(runmod.SCRAPERS, "krg", Fake)
+    with caplog.at_level(logging.INFO, logger="partly.pipeline.run"):
+        runmod.crawl_source("krg", fetcher=fetcher)
+    msgs = [r for r in caplog.records if "were redirects" in r.getMessage()]
+    assert len(msgs) == 1 and msgs[0].levelname == level

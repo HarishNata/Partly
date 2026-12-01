@@ -114,6 +114,7 @@ class KrgScraper(BaseScraper):
     name = "krg"
     label = "Kohr Royer Griffith"
     base_url = BASE
+    allowed_hosts = ("krgre.com",)
 
     def scrape(self) -> Iterator[RawListing]:
         units = parse_list_page(self.fetcher.get(LIST_URL))

@@ -148,6 +148,7 @@ class PellaScraper(BaseScraper):
     name = "pella"
     label = "Pella Company"
     base_url = BASE
+    allowed_hosts = ("pellaco.com",)
 
     def scrape(self) -> Iterator[RawListing]:
         cards, last = parse_search_page(self.fetcher.get(SEARCH_URL))

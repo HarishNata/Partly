@@ -232,6 +232,7 @@ class OsuOffCampusScraper(BaseScraper):
     name = "osu_offcampus"
     label = "OSU Off-Campus"
     base_url = BASE
+    allowed_hosts = ("osu.edu",)
 
     def scrape(self) -> Iterator[RawListing]:
         first_html = self.fetcher.get(SEARCH_URL)

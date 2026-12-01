@@ -15,14 +15,17 @@ from .geocode import geocode
 
 log = logging.getLogger(__name__)
 
+REDIRECT_WARN_SHARE = 0.10  # warn when at least this share of a crawl's requests were redirects
+
 
 def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | None = None,
                  max_details: int | None = None) -> CrawlRun:
     init_db()
     engine = get_engine()
     own = fetcher is None
-    fetcher = fetcher or Fetcher()
-    scraper = SCRAPERS[name](fetcher, max_pages=max_pages, max_details=max_details)
+    cls = SCRAPERS[name]
+    fetcher = fetcher or Fetcher(allowed_hosts=cls.hosts())
+    scraper = cls(fetcher, max_pages=max_pages, max_details=max_details)
     with Session(engine) as session:
         run = CrawlRun(source=name)
         session.add(run)
@@ -31,6 +34,7 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
         started = run.started_at
         counts = {"seen": 0, "created": 0, "updated": 0, "price_changes": 0}
         redirects_before = getattr(fetcher, "redirects", 0)
+        requests_before = getattr(fetcher, "requests", 0)
         try:
             for raw in scraper.scrape():
                 try:
@@ -66,9 +70,15 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
                 fetcher.close()
         run.errors = scraper.errors[:200]
         counts["redirects"] = getattr(fetcher, "redirects", 0) - redirects_before
+        requests = getattr(fetcher, "requests", 0) - requests_before
         if counts["redirects"]:
-            log.warning("%s: followed %d redirect(s); its URLs may need updating to the canonical ones",
-                        name, counts["redirects"])
+            # A few redirects are normal; a high share means the scraper's URLs drifted from the
+            # site's canonical ones and every fetch now costs an extra request.
+            share = counts["redirects"] / max(requests, 1)
+            level = logging.WARNING if share >= REDIRECT_WARN_SHARE else logging.INFO
+            log.log(level, "%s: %d of %d requests were redirects (%.0f%%)%s", name, counts["redirects"],
+                    requests, 100 * share,
+                    "; update the scraper's URLs to the canonical ones" if level == logging.WARNING else "")
         for field, value in counts.items():
             setattr(run, field, value)
         run.finished_at = utcnow()

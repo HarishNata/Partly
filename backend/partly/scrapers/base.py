@@ -1,14 +1,18 @@
 """Shared scraper plumbing: the RawListing shape every scraper emits, and a polite fetcher."""
 from __future__ import annotations
 
+import ipaddress
 import logging
+import os
+import socket
 import time
 import urllib.robotparser
 from abc import ABC, abstractmethod
 from datetime import date
-from typing import Iterator, Optional
+from typing import Iterable, Iterator, Optional
 from urllib.parse import urljoin, urlsplit
 
+import httpcore
 import httpx
 from pydantic import BaseModel, Field
 
@@ -68,6 +72,82 @@ class RobotsUnavailable(RobotsDisallowed):
 MAX_REDIRECTS = 5  # RFC 9309 asks crawlers to follow at least five
 
 
+class UnsafeTarget(Exception):
+    """A request or redirect would reach somewhere a crawler must not go: a non-HTTP scheme,
+    an https->http downgrade, a host outside the scraper's allowlist, or a non-public IP
+    (loopback, private, link-local such as cloud metadata 169.254.169.254, reserved, ...)."""
+
+
+def _resolve(host: str) -> list[str]:
+    """All addresses `host` resolves to (module-level so tests can substitute it)."""
+    try:
+        return [ipaddress.ip_address(host).compressed]  # already an IP literal
+    except ValueError:
+        pass
+    infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    return list(dict.fromkeys(info[4][0] for info in infos))
+
+
+def _is_public(ip: str) -> bool:
+    addr = ipaddress.ip_address(ip.split("%", 1)[0])
+    if addr.version == 6 and addr.ipv4_mapped:  # ::ffff:127.0.0.1 is loopback, not "global v6"
+        addr = addr.ipv4_mapped
+    return addr.is_global and not addr.is_multicast
+
+
+def safe_addresses(host: str) -> list[str]:
+    """Resolve `host`; raise UnsafeTarget unless every address is public."""
+    try:
+        ips = _resolve(host)
+    except OSError as e:
+        raise UnsafeTarget(f"{host}: cannot resolve ({e})") from e
+    bad = [ip for ip in ips if not _is_public(ip)]
+    if not ips or bad:
+        raise UnsafeTarget(f"{host} resolves to non-public address(es) {bad or ips}")
+    return ips
+
+
+class _GuardedBackend(httpcore.NetworkBackend):
+    """Resolves and validates the host at connect time and connects to that exact IP, so a
+    DNS answer can't change between the safety check and the connection (DNS rebinding).
+    TLS still verifies the certificate against the hostname, not the IP."""
+
+    def __init__(self):
+        self._inner = httpcore.SyncBackend()
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        ip = safe_addresses(host)[0]
+        return self._inner.connect_tcp(ip, port, timeout=timeout, local_address=local_address,
+                                       socket_options=socket_options)
+
+    def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise UnsafeTarget("unix sockets are not allowed")
+
+    def sleep(self, seconds):
+        self._inner.sleep(seconds)
+
+
+def _env_proxy() -> bool:
+    return any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                                           "ALL_PROXY", "all_proxy"))
+
+
+def _default_client(user_agent: str) -> httpx.Client:
+    common = dict(headers={"User-Agent": user_agent, "Accept-Language": "en-US"}, timeout=30.0,
+                  follow_redirects=False)
+    if _env_proxy():
+        # Behind a proxy the proxy opens the connections, so connect-time pinning can't apply;
+        # every hop is still checked up front (Fetcher._check_target), and the proxy/egress
+        # firewall should block private and metadata ranges.
+        log.info("HTTP proxy configured: target IPs are checked before each request, not pinned")
+        return httpx.Client(**common)
+    transport = httpx.HTTPTransport()
+    # httpx has no public hook for the network backend; this attribute is covered by
+    # tests/test_fetcher.py::test_default_client_pins_connections (fails if httpx changes it).
+    transport._pool._network_backend = _GuardedBackend()
+    return httpx.Client(transport=transport, **common)
+
+
 class Fetcher:
     """httpx client that honours robots.txt, keeps a per-host delay, and retries politely.
 
@@ -76,15 +156,16 @@ class Fetcher:
     """
 
     def __init__(self, user_agent: str | None = None, min_delay: float | None = None,
-                 client: httpx.Client | None = None, max_retries: int = 3):
+                 client: httpx.Client | None = None, max_retries: int = 3,
+                 allowed_hosts: Iterable[str] | None = None):
         self.user_agent = user_agent or settings.user_agent
         self.min_delay = settings.min_delay if min_delay is None else min_delay
         self.max_retries = max_retries
-        self.client = client or httpx.Client(
-            headers={"User-Agent": self.user_agent, "Accept-Language": "en-US"},
-            timeout=30.0,
-            follow_redirects=False,
-        )
+        self.client = client or _default_client(self.user_agent)
+        # Domains requests may go to (a host matches its domain and any subdomain). None = any
+        # public host. crawl_source() sets it from the scraper's `allowed_hosts`.
+        self.allowed_hosts: set[str] | None = {h.lower() for h in allowed_hosts} if allowed_hosts else None
+        self.requests = 0  # HTTP requests sent (pages and robots.txt)
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
         self._last: dict[str, float] = {}
         self._unavailable: set[str] = set()
@@ -112,7 +193,26 @@ class Fetcher:
 
     def _send(self, url: str) -> httpx.Response:
         # follow_redirects=False per request, so an injected client can't follow on its own.
+        self.requests += 1
         return self.client.get(url, follow_redirects=False)
+
+    def _host_allowed(self, host: str) -> bool:
+        return self.allowed_hosts is None or any(
+            host == d or host.endswith("." + d) for d in self.allowed_hosts)
+
+    def _check_target(self, url: str, came_from: str | None = None):
+        """Raise UnsafeTarget unless `url` is somewhere this crawler may go."""
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https"):
+            raise UnsafeTarget(f"refused {parts.scheme or 'scheme-less'} URL {url}")
+        if came_from and urlsplit(came_from).scheme == "https" and parts.scheme == "http":
+            raise UnsafeTarget(f"refused https -> http downgrade to {url}")
+        host = (parts.hostname or "").lower()
+        if not host:
+            raise UnsafeTarget(f"no host in {url}")
+        if not self._host_allowed(host):
+            raise UnsafeTarget(f"{host} is outside this scraper's allowed hosts {sorted(self.allowed_hosts)}")
+        safe_addresses(host)
 
     @staticmethod
     def _is_hop(r: httpx.Response) -> bool:
@@ -124,6 +224,7 @@ class Fetcher:
         self.redirects += 1
         target = urljoin(str(r.url), r.headers["Location"])
         log.info("redirect %s %s -> %s", r.status_code, r.url, target)
+        self._check_target(target, came_from=str(r.url))  # before anything is sent there
         return target
 
     def _fetch_robots(self, origin: str) -> httpx.Response | None:
@@ -152,7 +253,7 @@ class Fetcher:
             except httpx.TransportError as e:
                 log.info("robots.txt fetch for %s failed (%s), attempt %d", origin, e, attempt + 1)
                 r = None
-            except httpx.RequestError as e:  # e.g. DecodingError: retrying won't help
+            except (httpx.RequestError, UnsafeTarget) as e:  # e.g. DecodingError, refused redirect
                 log.info("robots.txt fetch for %s failed (%s); not retrying", origin, e)
                 return None
             else:
@@ -241,6 +342,7 @@ class Fetcher:
         raise RuntimeError("unreachable")
 
     def get(self, url: str) -> str:
+        self._check_target(url)
         for _ in range(MAX_REDIRECTS + 1):
             self._check_allowed(url)  # every hop, against the target's own robots.txt
             r = self._request(url)
@@ -259,6 +361,9 @@ def is_gone(exc: Exception) -> bool:
 class BaseScraper(ABC):
     name: str = ""
     base_url: str = ""
+    # Domains this scraper may fetch from (each includes its subdomains). Requests and
+    # redirects anywhere else are refused. Defaults to base_url's host.
+    allowed_hosts: tuple[str, ...] = ()
     # Human-readable label shown in the UI
     label: str = ""
 
@@ -269,6 +374,10 @@ class BaseScraper(ABC):
         self.errors: list[str] = []
         self.gone: list[str] = []  # listings removed mid-crawl (not an error)
         self.complete = True  # False when limits or errors stopped us short of the full set
+
+    @classmethod
+    def hosts(cls) -> tuple[str, ...]:
+        return cls.allowed_hosts or ((urlsplit(cls.base_url).hostname,) if cls.base_url else ())
 
     @abstractmethod
     def scrape(self) -> Iterator[RawListing]:

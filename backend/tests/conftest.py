@@ -12,6 +12,20 @@ def fixture(path: str) -> str:
     return (FIXTURES / path).read_text(encoding="utf-8", errors="replace")
 
 
+@pytest.fixture(autouse=True)
+def fake_dns(monkeypatch):
+    """Test hosts (*.test) resolve to a public documentation-range address; other names and
+    IP literals go through the real resolver, so the SSRF checks still see real answers."""
+    from partly.scrapers import base
+
+    real = base._resolve
+
+    def resolve(host):
+        return ["93.184.216.34"] if host.endswith(".test") else real(host)
+
+    monkeypatch.setattr(base, "_resolve", resolve)
+
+
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     from partly import db as dbmod

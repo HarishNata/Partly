@@ -26,8 +26,19 @@ URL/email), honours robots.txt and `Crawl-delay`, waits ≥2 s between requests 
 host, and backs off on 429/5xx (honouring `Retry-After`). Redirects are followed by the
 crawler itself, not the HTTP client, so every hop is checked against the target's
 robots.txt and spaced like any other request. Each crawl records how many redirects it
-followed (`redirects` in `/api/meta` and the CLI output); a non-zero count usually means a
-scraper's URLs have drifted from the site's canonical ones and should be updated.
+followed (`redirects` in `/api/meta` and the CLI output); a warning is logged when 10% or
+more of a crawl's requests were redirects, which usually means a scraper's URLs have
+drifted from the site's canonical ones and should be updated.
+
+**Where the crawler may go.** Every request and redirect hop (including robots.txt
+redirects) is refused unless it is `http`/`https`, not an `https` → `http` downgrade, on
+one of the scraper's `allowed_hosts` domains, and resolves only to public IP addresses —
+never loopback, private, link-local (e.g. cloud metadata `169.254.169.254`) or reserved
+ranges. On direct connections the address is also re-checked and pinned at connect time,
+so DNS can't swap in an internal address after the check. Behind an HTTP proxy
+(`HTTPS_PROXY`), the proxy opens the connections, so only the up-front check applies:
+configure the proxy or egress firewall to block private and metadata ranges too. The
+up-front check needs local DNS; a host that can't be resolved locally is refused.
 
 ### Run it
 
