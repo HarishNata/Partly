@@ -1,6 +1,7 @@
 """Shared scraper plumbing: the RawListing shape every scraper emits, and a polite fetcher."""
 from __future__ import annotations
 
+import concurrent.futures
 import ipaddress
 import logging
 import os
@@ -113,10 +114,40 @@ def _is_public(ip: str) -> bool:
     return addr.is_global and not addr.is_multicast
 
 
-def safe_addresses(host: str) -> list[str]:
-    """Resolve `host`; raise UnsafeTarget unless every address is public."""
+DNS_TIMEOUT = 10.0  # seconds for the up-front check; connections use their own deadline
+# getaddrinfo() has no timeout, so lookups run here and are waited on with one. A lookup that
+# stalls keeps its worker until the system resolver gives up; the pool is small and bounded.
+_dns_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="partly-dns")
+
+
+class DNSTimeout(OSError):
+    pass
+
+
+def _resolve_within(host: str, timeout: float | None) -> list[str]:
+    if timeout is None:
+        return _resolve(host)
+    if timeout <= 0:
+        raise DNSTimeout(f"no time left to resolve {host}")
+    future = _dns_pool.submit(_resolve, host)
     try:
-        ips = _resolve(host)
+        return future.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        future.cancel()
+        raise DNSTimeout(f"resolving {host} took longer than {timeout:.1f}s") from None
+
+
+_DEFAULT = object()
+
+
+def safe_addresses(host: str, timeout: float | None | object = _DEFAULT) -> list[str]:
+    """Resolve `host` (within `timeout`, default DNS_TIMEOUT read at call time); raise
+    UnsafeTarget unless every address is public. A lookup that fails or times out raises
+    UnsafeTarget too (DNSTimeout is the cause)."""
+    if timeout is _DEFAULT:
+        timeout = DNS_TIMEOUT
+    try:
+        ips = _resolve_within(host, timeout)
     except OSError as e:
         raise UnsafeTarget(f"{host}: cannot resolve ({e})") from e
     bad = [ip for ip in ips if not _is_public(ip)]
@@ -140,15 +171,24 @@ class _GuardedBackend(httpcore.NetworkBackend):
     MIN_ATTEMPT_TIMEOUT = 3.0
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        ips = safe_addresses(host)  # all checked; try each, like a normal client would
+        # The deadline covers the DNS lookup too, so a stalled resolver can't exceed `timeout`.
         deadline = None if timeout is None else time.monotonic() + timeout
+        try:
+            ips = safe_addresses(host, timeout=timeout)  # all checked; try each, like a normal client
+        except UnsafeTarget as e:
+            if isinstance(e.__cause__, DNSTimeout):  # a timeout, not a refusal: let callers retry
+                raise httpcore.ConnectTimeout(str(e.__cause__)) from e
+            raise
+        if deadline is not None:
+            timeout = max(deadline - time.monotonic(), 0.0)  # what the lookup left over
         share = None if timeout is None else max(timeout / len(ips), min(self.MIN_ATTEMPT_TIMEOUT, timeout))
         last_error = None
-        for ip in ips:
+        for tried, ip in enumerate(ips):
             attempt_timeout = None
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    log.debug("connect to %s: deadline reached after %d of %d addresses", host, tried, len(ips))
                     break
                 attempt_timeout = min(share, remaining)
             try:

@@ -225,8 +225,10 @@ def test_connect_timeout_is_shared_across_addresses(monkeypatch, n_ips, timeout,
     backend._inner = Slow()
     with pytest.raises(httpcore.ConnectTimeout):
         backend.connect_tcp("multi.test", 443, timeout=timeout)
-    assert timeouts == pytest.approx(expected) if timeout else timeouts == expected
-    if timeout is not None:
+    if timeout is None:
+        assert timeouts == expected
+    else:
+        assert timeouts == pytest.approx(expected)
         assert sum(timeouts) <= timeout + 1e-9  # the caller's timeout bounds the whole sequence
 
 
@@ -237,3 +239,85 @@ def test_connect_with_no_time_left_raises_timeout(monkeypatch):
     backend = base._GuardedBackend()
     with pytest.raises(httpcore.ConnectTimeout):
         backend.connect_tcp("multi.test", 443, timeout=0)
+
+
+
+# ---- DNS lookups are bounded ------------------------------------------------------
+
+def _stalling_resolver(monkeypatch, seconds):
+    import time as real_time
+
+    def resolve(host):
+        real_time.sleep(seconds)  # a resolver that hangs (real time: runs in the DNS pool)
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(base, "_resolve", resolve)
+
+
+def test_stalled_dns_at_connect_is_a_retryable_timeout(monkeypatch):
+    import time as real_time
+
+    import httpcore
+
+    _stalling_resolver(monkeypatch, 2.0)
+    started = real_time.monotonic()
+    with pytest.raises(httpcore.ConnectTimeout, match="took longer than"):
+        base._GuardedBackend().connect_tcp("slow-dns.test", 443, timeout=0.2)
+    assert real_time.monotonic() - started < 1.0  # bounded by the timeout, not the resolver
+
+
+def test_stalled_dns_in_up_front_check_refuses_the_host(monkeypatch):
+    _stalling_resolver(monkeypatch, 2.0)
+    monkeypatch.setattr(base, "DNS_TIMEOUT", 0.2)
+    f = fetcher_for({}, [])
+    with pytest.raises(UnsafeTarget, match="took longer than") as info:
+        f._check_target("https://slow-dns.test/page")
+    assert isinstance(info.value.__cause__, base.DNSTimeout)
+
+
+def test_dns_time_counts_against_the_connect_deadline(monkeypatch):
+    import httpcore
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(base.time, "monotonic", lambda: clock["t"])
+
+    def slow_lookup(host):
+        clock["t"] += 12.0  # the lookup uses 12 s of a 30 s budget
+        return ["93.184.216.1", "93.184.216.2", "93.184.216.3"]
+
+    monkeypatch.setattr(base, "_resolve", slow_lookup)
+    timeouts = []
+
+    class Slow:
+        def connect_tcp(self, ip, port, timeout=None, **kw):
+            timeouts.append(timeout)
+            clock["t"] += timeout
+            raise httpcore.ConnectTimeout("slow")
+
+    backend = base._GuardedBackend()
+    backend._inner = Slow()
+    with pytest.raises(httpcore.ConnectTimeout):
+        backend.connect_tcp("multi.test", 443, timeout=30.0)
+    assert timeouts == pytest.approx([6.0, 6.0, 6.0])  # the 18 s left, shared three ways
+    assert 12.0 + sum(timeouts) <= 30.0 + 1e-9
+
+
+def test_skipped_addresses_are_logged(monkeypatch, caplog):
+    import logging
+
+    import httpcore
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(base.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(base, "_resolve", lambda h: [f"93.184.216.{i + 1}" for i in range(20)])
+
+    class Slow:
+        def connect_tcp(self, ip, port, timeout=None, **kw):
+            clock["t"] += timeout
+            raise httpcore.ConnectTimeout("slow")
+
+    backend = base._GuardedBackend()
+    backend._inner = Slow()
+    with caplog.at_level(logging.DEBUG, logger="partly.scrapers.base"), pytest.raises(httpcore.ConnectTimeout):
+        backend.connect_tcp("many.test", 443, timeout=30.0)
+    assert any("deadline reached after 10 of 20 addresses" in r.getMessage() for r in caplog.records)
