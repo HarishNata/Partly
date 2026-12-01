@@ -175,3 +175,48 @@ def test_http_and_https_share_one_delay(monkeypatch):
     f.get("https://x.test/a")
     f.get("http://x.test/b")  # same host over the other scheme must still wait
     assert slept and abs(slept[-1] - 2) < 1e-6
+
+
+def _fake_clock(monkeypatch):
+    """Deterministic clock: sleep() advances time; returns (log of (time, path) requests, sleeps)."""
+    clock = {"t": 1000.0}
+    slept = []
+    monkeypatch.setattr(base.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(base.time, "sleep", lambda s: (slept.append(s), clock.update(t=clock["t"] + s)))
+    return clock, slept
+
+
+def test_robots_retries_are_spaced_even_with_retry_after_zero(monkeypatch):
+    clock, _ = _fake_clock(monkeypatch)
+    hits = []
+
+    def handler(req):
+        hits.append((clock["t"], req.url.path))
+        if req.url.path == "/robots.txt" and len(hits) < 3:
+            return httpx.Response(503, headers={"Retry-After": "0"})  # "retry immediately"
+        return httpx.Response(404) if req.url.path == "/robots.txt" else httpx.Response(200, text="ok")
+
+    f = Fetcher(user_agent="t", min_delay=2, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert f.get("https://x.test/page") == "ok"
+    times = [t for t, _ in hits]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert [p for _, p in hits] == ["/robots.txt"] * 3 + ["/page"]
+    assert all(g >= 2 - 1e-9 for g in gaps), gaps  # never faster than min_delay
+
+
+def test_first_page_waits_after_robots(monkeypatch):
+    clock, _ = _fake_clock(monkeypatch)
+    hits = []
+
+    def handler(req):
+        hits.append((clock["t"], req.url.path))
+        if req.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nCrawl-delay: 5\n")
+        return httpx.Response(200, text="ok")
+
+    f = Fetcher(user_agent="t", min_delay=2, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    f.get("https://x.test/a")
+    f.get("https://x.test/b")
+    (t_robots, _), (t_a, _), (t_b, _) = hits
+    assert t_a - t_robots >= 5 - 1e-9  # robots.txt counts as a request; its Crawl-delay applies
+    assert t_b - t_a >= 5 - 1e-9

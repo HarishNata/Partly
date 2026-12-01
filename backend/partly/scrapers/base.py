@@ -104,7 +104,11 @@ class Fetcher:
         """
         backoff = max(self.min_delay, 1.0) * 2
         r = None
+        host = urlsplit(origin).netloc
         for attempt in range(self.max_retries + 1):
+            # Same per-host spacing as page requests (min_delay: the Crawl-delay isn't known
+            # yet). Also covers retries the server says to make immediately (Retry-After: 0).
+            self._space(host, self.min_delay)
             try:
                 r = self.client.get(origin + "/robots.txt")
             except httpx.TransportError as e:
@@ -156,12 +160,18 @@ class Fetcher:
         crawl_delay = rp.crawl_delay(self.user_agent) if rp else None
         return max(self.min_delay, float(crawl_delay or 0))
 
-    def _wait(self, url: str):
-        host = urlsplit(url).netloc  # by host, so http:// and https:// share one delay
-        wait = self._last.get(host, 0) + self._delay_for(url) - time.monotonic()
+    def _space(self, host: str, delay: float):
+        """Sleep until `delay` seconds have passed since the last request to `host`, then record this one."""
+        wait = self._last.get(host, 0) + delay - time.monotonic()
         if wait > 0:
             time.sleep(wait)
         self._last[host] = time.monotonic()
+
+    def _wait(self, url: str):
+        # Resolve the delay first: that may fetch robots.txt, which records its own request
+        # time, so the first page request is spaced after it too.
+        delay = self._delay_for(url)
+        self._space(urlsplit(url).netloc, delay)  # by host, so http:// and https:// share one delay
 
     def get(self, url: str) -> str:
         if not self.allowed(url):
