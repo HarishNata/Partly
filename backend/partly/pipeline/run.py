@@ -56,6 +56,7 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
             run.status = "ok" if scraper.complete and not scraper.errors else "partial"
         except Exception as e:
             session.rollback()
+            counts.pop("deactivated", None)  # rolled back with everything else uncommitted
             log.exception("%s crawl failed", name)
             run.status = "failed"
             scraper.errors.append(f"fatal: {e}")

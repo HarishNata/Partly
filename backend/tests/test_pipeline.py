@@ -292,3 +292,30 @@ def test_corrected_address_joins_other_sources_unit(db):
         == {"osu_offcampus", "krg"}
     stale = db.exec(select(Unit).where(Unit.active == False)).one()  # noqa: E712
     assert stale.street == "55 E"  # old unit left empty and hidden, not shown as a duplicate
+
+
+def test_failed_deactivation_is_not_reported(db, monkeypatch):
+    from partly.pipeline import run as runmod
+    from partly.scrapers.base import BaseScraper
+
+    old = utcnow() - timedelta(hours=7)
+    upsert_listing(db, raw(source="krg", source_id="gone", street="1 Gone St"), now=old)
+    db.commit()
+
+    class Fake(BaseScraper):
+        name = "krg"
+
+        def scrape(self):
+            yield raw(source="krg", source_id="kept", street="2 Kept St")
+
+    def boom(session, source, started):
+        deactivate_unseen(session, source, started)  # flushes the deactivation...
+        raise RuntimeError("disk I/O error")  # ...then the run dies before committing
+
+    monkeypatch.setitem(runmod.SCRAPERS, "krg", Fake)
+    monkeypatch.setattr(runmod, "deactivate_unseen", boom)
+    run = runmod.crawl_source("krg", fetcher=object())
+    assert run.status == "failed" and run.deactivated == 0
+    db.expire_all()
+    gone = db.exec(select(SourceListing).where(SourceListing.source_id == "gone")).one()
+    assert gone.active  # rolled back, and the run row agrees

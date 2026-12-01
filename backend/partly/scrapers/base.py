@@ -99,7 +99,8 @@ class Fetcher:
     def _fetch_robots(self, origin: str) -> httpx.Response | None:
         """GET robots.txt, retrying transient failures (network errors, 429, 5xx).
 
-        Returns the final response, or None if every attempt hit a network error.
+        Returns the final response, or None if it couldn't be fetched (every attempt hit a
+        network error, or a non-transient request error such as a redirect loop).
         """
         backoff = max(self.min_delay, 1.0) * 2
         r = None
@@ -109,14 +110,23 @@ class Fetcher:
             except httpx.TransportError as e:
                 log.info("robots.txt fetch for %s failed (%s), attempt %d", origin, e, attempt + 1)
                 r = None
+            except httpx.RequestError as e:  # e.g. TooManyRedirects, DecodingError: retrying won't help
+                log.info("robots.txt fetch for %s failed (%s); not retrying", origin, e)
+                return None
             else:
                 if r.status_code != 429 and r.status_code < 500:
                     return r
                 log.info("robots.txt for %s returned %s, attempt %d", origin, r.status_code, attempt + 1)
             if attempt < self.max_retries:
-                time.sleep(backoff)
+                time.sleep(self._retry_after(r, backoff))
                 backoff *= 2
         return r
+
+    @staticmethod
+    def _retry_after(r: httpx.Response | None, default: float, cap: float = 300) -> float:
+        """Seconds to wait before retrying: the server's Retry-After if given, else `default`."""
+        value = r.headers.get("Retry-After", "") if r is not None else ""
+        return min(float(value), cap) if value.isdigit() else default
 
     def _robots_for(self, url: str) -> urllib.robotparser.RobotFileParser | None:
         origin = self._origin(url)
@@ -147,7 +157,7 @@ class Fetcher:
         return max(self.min_delay, float(crawl_delay or 0))
 
     def _wait(self, url: str):
-        host = self._origin(url)
+        host = urlsplit(url).netloc  # by host, so http:// and https:// share one delay
         wait = self._last.get(host, 0) + self._delay_for(url) - time.monotonic()
         if wait > 0:
             time.sleep(wait)
@@ -161,6 +171,7 @@ class Fetcher:
         backoff = max(self.min_delay, 1.0) * 2
         for attempt in range(self.max_retries + 1):
             self._wait(url)
+            r = None
             try:
                 r = self.client.get(url)
             except httpx.TransportError as e:
@@ -171,14 +182,11 @@ class Fetcher:
                 if r.status_code == 429 or r.status_code >= 500:
                     if attempt == self.max_retries:
                         r.raise_for_status()
-                    retry_after = r.headers.get("Retry-After", "")
-                    if retry_after.isdigit():
-                        time.sleep(min(int(retry_after), 300))
                     log.info("HTTP %s on %s, retrying", r.status_code, url)
                 else:
                     r.raise_for_status()
                     return r.text
-            time.sleep(backoff)
+            time.sleep(self._retry_after(r, backoff))
             backoff *= 2
         raise RuntimeError("unreachable")
 

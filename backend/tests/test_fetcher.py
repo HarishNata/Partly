@@ -121,3 +121,57 @@ def test_robots_429_means_do_not_crawl(monkeypatch):
     f = make(lambda req: httpx.Response(429) if req.url.path == "/robots.txt" else httpx.Response(200, text="ok"))
     with pytest.raises(RobotsUnavailable):
         f.get("https://x.test/page")
+
+
+def test_robots_redirect_loop_is_handled(monkeypatch):
+    from partly.scrapers.base import RobotsUnavailable
+
+    monkeypatch.setattr(base.time, "sleep", lambda s: None)
+    calls = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        if req.url.path == "/robots.txt":
+            return httpx.Response(301, headers={"Location": "https://x.test/robots.txt"})
+        return httpx.Response(200, text="ok")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+    f = Fetcher(user_agent="t", min_delay=0, client=client)
+    with pytest.raises(RobotsUnavailable):  # handled, not a TooManyRedirects crash
+        f.get("https://x.test/page")
+    assert "/page" not in calls
+
+
+def test_retry_after_is_honoured(monkeypatch):
+    slept = []
+    monkeypatch.setattr(base.time, "sleep", slept.append)
+    state = {"robots": 0, "page": 0}
+
+    def handler(req):
+        if req.url.path == "/robots.txt":
+            state["robots"] += 1
+            if state["robots"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "7"})
+            return httpx.Response(404)
+        state["page"] += 1
+        if state["page"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "11"})
+        return httpx.Response(200, text="ok")
+
+    assert make(handler).get("https://x.test/p") == "ok"
+    assert 7 in slept and 11 in slept  # the server's wait, not our default backoff
+
+
+def test_http_and_https_share_one_delay(monkeypatch):
+    clock = {"t": 1000.0}
+    slept = []
+    monkeypatch.setattr(base.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(base.time, "sleep", lambda s: (slept.append(s), clock.update(t=clock["t"] + s)))
+
+    def handler(req):
+        return httpx.Response(404) if req.url.path == "/robots.txt" else httpx.Response(200, text="ok")
+
+    f = Fetcher(user_agent="t", min_delay=2, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    f.get("https://x.test/a")
+    f.get("http://x.test/b")  # same host over the other scheme must still wait
+    assert slept and abs(slept[-1] - 2) < 1e-6
