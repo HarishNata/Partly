@@ -91,26 +91,49 @@ class Fetcher:
     def __exit__(self, *exc):
         self.close()
 
-    def _robots_for(self, url: str) -> urllib.robotparser.RobotFileParser | None:
+    @staticmethod
+    def _origin(url: str) -> str:
         parts = urlsplit(url)
-        origin = f"{parts.scheme}://{parts.netloc}"
-        if origin not in self._robots:
-            rp = urllib.robotparser.RobotFileParser()
+        return f"{parts.scheme}://{parts.netloc}"
+
+    def _fetch_robots(self, origin: str) -> httpx.Response | None:
+        """GET robots.txt, retrying transient failures (network errors, 429, 5xx).
+
+        Returns the final response, or None if every attempt hit a network error.
+        """
+        backoff = max(self.min_delay, 1.0) * 2
+        r = None
+        for attempt in range(self.max_retries + 1):
             try:
                 r = self.client.get(origin + "/robots.txt")
-            except httpx.HTTPError as e:
-                log.warning("robots.txt fetch failed for %s: %s; not crawling it this run", origin, e)
+            except httpx.TransportError as e:
+                log.info("robots.txt fetch for %s failed (%s), attempt %d", origin, e, attempt + 1)
+                r = None
+            else:
+                if r.status_code != 429 and r.status_code < 500:
+                    return r
+                log.info("robots.txt for %s returned %s, attempt %d", origin, r.status_code, attempt + 1)
+            if attempt < self.max_retries:
+                time.sleep(backoff)
+                backoff *= 2
+        return r
+
+    def _robots_for(self, url: str) -> urllib.robotparser.RobotFileParser | None:
+        origin = self._origin(url)
+        if origin not in self._robots:
+            rp = urllib.robotparser.RobotFileParser()
+            r = self._fetch_robots(origin)
+            # RFC 9309: 4xx means there are no rules. A server error, a network failure, or
+            # 429 (being told to slow down) means: don't crawl this host this run.
+            if r is None or r.status_code == 429 or r.status_code >= 500:
+                why = "unreachable" if r is None else f"HTTP {r.status_code}"
+                log.warning("robots.txt for %s %s after retries; not crawling it this run", origin, why)
                 self._unavailable.add(origin)
                 rp.parse(["User-agent: *", "Disallow: /"])
+            elif r.status_code >= 400:
+                rp = None
             else:
-                if r.status_code >= 500:
-                    log.warning("robots.txt for %s returned %s; not crawling it this run", origin, r.status_code)
-                    self._unavailable.add(origin)
-                    rp.parse(["User-agent: *", "Disallow: /"])
-                elif r.status_code >= 400:
-                    rp = None  # no robots.txt (4xx): everything allowed
-                else:
-                    rp.parse(r.text.splitlines())
+                rp.parse(r.text.splitlines())
             self._robots[origin] = rp
         return self._robots[origin]
 
@@ -124,7 +147,7 @@ class Fetcher:
         return max(self.min_delay, float(crawl_delay or 0))
 
     def _wait(self, url: str):
-        host = urlsplit(url).netloc
+        host = self._origin(url)
         wait = self._last.get(host, 0) + self._delay_for(url) - time.monotonic()
         if wait > 0:
             time.sleep(wait)
@@ -132,8 +155,7 @@ class Fetcher:
 
     def get(self, url: str) -> str:
         if not self.allowed(url):
-            parts = urlsplit(url)
-            if f"{parts.scheme}://{parts.netloc}" in self._unavailable:
+            if self._origin(url) in self._unavailable:
                 raise RobotsUnavailable(url)
             raise RobotsDisallowed(url)
         backoff = max(self.min_delay, 1.0) * 2

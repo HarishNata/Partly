@@ -58,9 +58,10 @@ def test_gives_up_after_retries(monkeypatch):
         f.get("https://x.test/p")
 
 
-def test_robots_5xx_means_do_not_crawl():
+def test_robots_5xx_means_do_not_crawl(monkeypatch):
     from partly.scrapers.base import RobotsUnavailable
 
+    monkeypatch.setattr(base.time, "sleep", lambda s: None)
     calls = []
 
     def handler(req):
@@ -72,12 +73,13 @@ def test_robots_5xx_means_do_not_crawl():
     f = make(handler)
     with pytest.raises(RobotsUnavailable):
         f.get("https://x.test/page")
-    assert calls == ["/robots.txt"]  # the page itself was never requested
+    assert set(calls) == {"/robots.txt"} and len(calls) == 4  # retried; the page was never requested
 
 
-def test_robots_network_error_means_do_not_crawl():
+def test_robots_network_error_means_do_not_crawl(monkeypatch):
     from partly.scrapers.base import RobotsUnavailable
 
+    monkeypatch.setattr(base.time, "sleep", lambda s: None)
     def handler(req):
         if req.url.path == "/robots.txt":
             raise httpx.ConnectError("boom")
@@ -90,3 +92,32 @@ def test_robots_network_error_means_do_not_crawl():
 def test_robots_4xx_still_means_no_rules():
     f = make(lambda req: httpx.Response(403) if req.url.path == "/robots.txt" else httpx.Response(200, text="ok"))
     assert f.get("https://x.test/page") == "ok"
+
+
+def test_robots_transient_failure_recovers(monkeypatch):
+    monkeypatch.setattr(base.time, "sleep", lambda s: None)
+    attempts = {"n": 0}
+
+    def handler(req):
+        if req.url.path == "/robots.txt":
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise httpx.ConnectError("blip")
+            if attempts["n"] == 2:
+                return httpx.Response(503)
+            return httpx.Response(200, text="User-agent: *\nDisallow: /private\n")
+        return httpx.Response(200, text="ok")
+
+    f = make(handler)
+    assert f.get("https://x.test/page") == "ok"  # one blip doesn't cost the whole run
+    with pytest.raises(RobotsDisallowed):
+        f.get("https://x.test/private/x")  # and the real rules apply
+
+
+def test_robots_429_means_do_not_crawl(monkeypatch):
+    from partly.scrapers.base import RobotsUnavailable
+
+    monkeypatch.setattr(base.time, "sleep", lambda s: None)
+    f = make(lambda req: httpx.Response(429) if req.url.path == "/robots.txt" else httpx.Response(200, text="ok"))
+    with pytest.raises(RobotsUnavailable):
+        f.get("https://x.test/page")

@@ -29,6 +29,7 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
         session.commit()
         session.refresh(run)
         started = run.started_at
+        counts = {"seen": 0, "created": 0, "updated": 0, "price_changes": 0}
         try:
             for raw in scraper.scrape():
                 try:
@@ -40,14 +41,16 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
                     # It wasn't marked seen, so deactivating now would hide a live listing.
                     scraper.complete = False
                     continue
-                run.seen += 1
-                run.created += res.created
-                run.updated += not res.created
-                run.price_changes += res.price_changed
-                if run.seen % 25 == 0:
-                    log.info("%s: %d listings", name, run.seen)
-            if scraper.complete and run.seen > 0:
-                run.deactivated = deactivate_unseen(session, name, started)
+                # Counted locally, not on `run`: a later rollback would discard pending changes
+                # to the run row along with the failed listing.
+                counts["seen"] += 1
+                counts["created"] += res.created
+                counts["updated"] += not res.created
+                counts["price_changes"] += res.price_changed
+                if counts["seen"] % 25 == 0:
+                    log.info("%s: %d listings", name, counts["seen"])
+            if scraper.complete and counts["seen"] > 0:
+                counts["deactivated"] = deactivate_unseen(session, name, started)
             else:
                 log.warning("%s: partial crawl, skipping inactivation", name)
             run.status = "ok" if scraper.complete and not scraper.errors else "partial"
@@ -60,6 +63,8 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
             if own:
                 fetcher.close()
         run.errors = scraper.errors[:200]
+        for field, value in counts.items():
+            setattr(run, field, value)
         run.finished_at = utcnow()
         session.add(run)
         session.commit()

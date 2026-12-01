@@ -245,3 +245,50 @@ def test_changed_address_leaves_shared_unit(db):
     assert len(units) == 2
     osu = db.exec(select(SourceListing).where(SourceListing.source_id == "s")).one()
     assert db.get(Unit, osu.unit_id).street == "99 Other St"
+
+
+def test_run_counters_survive_a_failed_upsert(db, monkeypatch):
+    from partly.pipeline import run as runmod
+    from partly.scrapers.base import BaseScraper
+
+    class Fake(BaseScraper):
+        name = "krg"
+
+        def scrape(self):
+            yield raw(source="krg", source_id="a", street="1 A St")
+            yield raw(source="krg", source_id="bad", street="2 B St")
+            yield raw(source="krg", source_id="c", street="3 C St")
+
+    real = runmod.upsert_listing
+
+    def flaky(session, r, now=None):
+        res = real(session, r, now)  # writes are flushed before the failure, as in real life
+        if r.source_id == "bad":
+            raise RuntimeError("database is locked")
+        return res
+
+    monkeypatch.setitem(runmod.SCRAPERS, "krg", Fake)
+    monkeypatch.setattr(runmod, "upsert_listing", flaky)
+    run = runmod.crawl_source("krg", fetcher=object())
+    assert (run.seen, run.created, run.status) == (2, 2, "partial")
+    db.expire_all()
+    assert {l.source_id for l in db.exec(select(SourceListing)).all()} == {"a", "c"}
+
+
+def test_corrected_address_joins_other_sources_unit(db):
+    # OSU stored "55 E" / unit "WART" (old parser); KRG has the real "55 E Stewart Ave".
+    upsert_listing(db, raw(source_id="s", street="55 E", unit="WART", lat=None, lng=None))
+    upsert_listing(db, raw(source="krg", source_id="k", street="55 E Stewart Ave", lat=None, lng=None))
+    db.commit()
+    assert len(db.exec(select(Unit)).all()) == 2
+
+    res = upsert_listing(db, raw(source_id="s", street="55 E Stewart Ave", unit=None, lat=None, lng=None))
+    db.commit()
+    db.expire_all()
+    assert res.merged_into_existing_unit
+    active = db.exec(select(Unit).where(Unit.active == True)).all()  # noqa: E712
+    assert len(active) == 1 and active[0].street == "55 E Stewart Ave"
+    assert {l.source for l in db.exec(select(SourceListing).where(SourceListing.unit_id == active[0].id))} \
+        == {"osu_offcampus", "krg"}
+    stale = db.exec(select(Unit).where(Unit.active == False)).one()  # noqa: E712
+    assert stale.street == "55 E"  # old unit left empty and hidden, not shown as a duplicate
