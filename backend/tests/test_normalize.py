@@ -53,3 +53,16 @@ def test_names_and_phones():
     assert normalize_phone("Local: 614-395-1993") == "614-395-1993"
     assert normalize_phone("+1 (614) 291 8000") == "614-291-8000"
     assert normalize_phone("123") is None
+
+
+def test_unit_keywords_must_be_whole_words():
+    # Regression: "Stewart" was split as street "55 E" + unit "WART".
+    assert split_unit("55 E Stewart Ave") == ("55 E Stewart Ave", None)
+    assert split_unit("100 Steelwood Rd") == ("100 Steelwood Rd", None)
+    assert split_unit("12 Unity Ave") == ("12 Unity Ave", None)
+    assert split_unit("9 Roomsford Ln") == ("9 Roomsford Ln", None)
+    assert split_unit("9 Aptos Way") == ("9 Aptos Way", None)
+    # Real unit keywords still work, including with punctuation.
+    assert split_unit("55 E Stewart Ave Apt. 2") == ("55 E Stewart Ave", "2")
+    assert split_unit("100 Steelwood Rd Ste 300") == ("100 Steelwood Rd", "300")
+    assert split_unit("12 Unity Ave Unit B") == ("12 Unity Ave", "B")

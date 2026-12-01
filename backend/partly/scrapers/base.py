@@ -61,6 +61,10 @@ class RobotsDisallowed(Exception):
     pass
 
 
+class RobotsUnavailable(RobotsDisallowed):
+    """robots.txt returned 5xx or couldn't be fetched: RFC 9309 says treat as disallow-all."""
+
+
 class Fetcher:
     """httpx client that honours robots.txt, keeps a per-host delay, and retries politely."""
 
@@ -76,6 +80,7 @@ class Fetcher:
         )
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
         self._last: dict[str, float] = {}
+        self._unavailable: set[str] = set()
 
     def close(self):
         self.client.close()
@@ -93,13 +98,19 @@ class Fetcher:
             rp = urllib.robotparser.RobotFileParser()
             try:
                 r = self.client.get(origin + "/robots.txt")
-                if r.status_code >= 400:
-                    rp = None  # no robots.txt: everything allowed
+            except httpx.HTTPError as e:
+                log.warning("robots.txt fetch failed for %s: %s; not crawling it this run", origin, e)
+                self._unavailable.add(origin)
+                rp.parse(["User-agent: *", "Disallow: /"])
+            else:
+                if r.status_code >= 500:
+                    log.warning("robots.txt for %s returned %s; not crawling it this run", origin, r.status_code)
+                    self._unavailable.add(origin)
+                    rp.parse(["User-agent: *", "Disallow: /"])
+                elif r.status_code >= 400:
+                    rp = None  # no robots.txt (4xx): everything allowed
                 else:
                     rp.parse(r.text.splitlines())
-            except httpx.HTTPError as e:
-                log.warning("robots.txt fetch failed for %s: %s", origin, e)
-                rp = None
             self._robots[origin] = rp
         return self._robots[origin]
 
@@ -121,6 +132,9 @@ class Fetcher:
 
     def get(self, url: str) -> str:
         if not self.allowed(url):
+            parts = urlsplit(url)
+            if f"{parts.scheme}://{parts.netloc}" in self._unavailable:
+                raise RobotsUnavailable(url)
             raise RobotsDisallowed(url)
         backoff = max(self.min_delay, 1.0) * 2
         for attempt in range(self.max_retries + 1):

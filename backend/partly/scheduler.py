@@ -25,14 +25,22 @@ def _job(name: str):
     log.info("enrich: %s", enrich())
 
 
-def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+def build_scheduler() -> BlockingScheduler:
     # One worker: crawls run back-to-back, never concurrently (polite to sites, safe for SQLite).
     sched = BlockingScheduler(timezone="UTC", executors={"default": ThreadPoolExecutor(1)})
     start = datetime.now(timezone.utc) + timedelta(seconds=5)
     for i, name in enumerate(SCRAPERS):
+        # misfire_grace_time=None: a job that waits in the single-worker queue behind a long
+        # crawl (OSU takes ~40 min) must still run late, not be dropped as "missed".
         sched.add_job(_job, "interval", hours=settings.crawl_interval_hours, args=[name], id=name,
-                      next_run_time=start + timedelta(minutes=10 * i), max_instances=1, coalesce=True)
+                      next_run_time=start + timedelta(minutes=10 * i), max_instances=1, coalesce=True,
+                      misfire_grace_time=None)
+    return sched
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    sched = build_scheduler()
     log.info("scheduling %s every %sh", ", ".join(SCRAPERS), settings.crawl_interval_hours)
     sched.start()
 

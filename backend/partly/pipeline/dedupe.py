@@ -118,6 +118,22 @@ def upsert_listing(session: Session, raw: RawListing, now=None) -> UpsertResult:
 
     unit = session.get(Unit, listing.unit_id) if listing and listing.unit_id else None
     key = address_key(raw.street, raw.unit)
+    if unit is not None:
+        prev = listing.raw or {}
+        prev_key = address_key(prev["street"], prev.get("unit")) if prev.get("street") else key
+        if prev_key != key:
+            # This listing's own address changed (re-written by the landlord, or a parser fix).
+            shared = session.exec(select(SourceListing.id).where(
+                SourceListing.unit_id == unit.id, SourceListing.id != listing.id)).first()
+            if shared is None:
+                unit.address_key, unit.street, unit.unit = key, raw.street, raw.unit
+                if unit.geocode_source == "nominatim":  # geocoded from the old address
+                    unit.lat = unit.lng = unit.geocode_source = None
+                    session.exec(delete(Commute).where(Commute.unit_id == unit.id))
+            else:
+                listing.unit_id, unit = None, None  # leave the shared unit; re-match below
+                session.add(listing)
+                session.flush()
     if unit is None:
         for candidate in session.exec(select(Unit).where(Unit.address_key == key)).all():
             if not _has_source(session, candidate.id, raw.source):

@@ -56,3 +56,37 @@ def test_gives_up_after_retries(monkeypatch):
     f = make(lambda req: httpx.Response(404) if req.url.path == "/robots.txt" else httpx.Response(500), max_retries=1)
     with pytest.raises(httpx.HTTPStatusError):
         f.get("https://x.test/p")
+
+
+def test_robots_5xx_means_do_not_crawl():
+    from partly.scrapers.base import RobotsUnavailable
+
+    calls = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        if req.url.path == "/robots.txt":
+            return httpx.Response(503)
+        return httpx.Response(200, text="ok")
+
+    f = make(handler)
+    with pytest.raises(RobotsUnavailable):
+        f.get("https://x.test/page")
+    assert calls == ["/robots.txt"]  # the page itself was never requested
+
+
+def test_robots_network_error_means_do_not_crawl():
+    from partly.scrapers.base import RobotsUnavailable
+
+    def handler(req):
+        if req.url.path == "/robots.txt":
+            raise httpx.ConnectError("boom")
+        return httpx.Response(200, text="ok")
+
+    with pytest.raises(RobotsUnavailable):
+        make(handler).get("https://x.test/page")
+
+
+def test_robots_4xx_still_means_no_rules():
+    f = make(lambda req: httpx.Response(403) if req.url.path == "/robots.txt" else httpx.Response(200, text="ok"))
+    assert f.get("https://x.test/page") == "ok"

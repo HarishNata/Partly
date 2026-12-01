@@ -179,3 +179,69 @@ def test_fuzzy_requires_matching_unit_labels(db):
     upsert_listing(db, raw(source="krg", source_id="x", street="198 East 16th Ave Rear", rent=1450, beds=2))
     db.commit()
     assert len(db.exec(select(Unit)).all()) == 3
+
+
+def test_upsert_failure_blocks_deactivation(db, monkeypatch):
+    from partly.pipeline import run as runmod
+    from partly.scrapers.base import BaseScraper
+
+    old = utcnow() - timedelta(hours=7)
+    upsert_listing(db, raw(source="krg", source_id="ok", street="1 Ok St"), now=old)
+    upsert_listing(db, raw(source="krg", source_id="flaky", street="2 Flaky St"), now=old)
+    db.commit()
+
+    class Fake(BaseScraper):
+        name = "krg"
+
+        def scrape(self):
+            yield raw(source="krg", source_id="ok", street="1 Ok St")
+            yield raw(source="krg", source_id="flaky", street="2 Flaky St")
+
+    real = runmod.upsert_listing
+
+    def flaky_upsert(session, r, now=None):
+        if r.source_id == "flaky":
+            raise RuntimeError("database is locked")
+        return real(session, r, now)
+
+    monkeypatch.setitem(runmod.SCRAPERS, "krg", Fake)
+    monkeypatch.setattr(runmod, "upsert_listing", flaky_upsert)
+    run = runmod.crawl_source("krg", fetcher=object())
+    assert run.status == "partial" and run.deactivated == 0
+    db.expire_all()
+    flaky = db.exec(select(SourceListing).where(SourceListing.source_id == "flaky")).one()
+    assert flaky.active  # still on the site; must not be hidden
+
+
+def test_parser_fix_corrects_stored_unit_address(db):
+    # Stored before the regex fix: street "55 E", unit "WART", geocoded from that bad address.
+    upsert_listing(db, raw(source_id="s", street="55 E", unit="WART", lat=None, lng=None))
+    db.commit()
+    unit = db.exec(select(Unit)).one()
+    unit.lat, unit.lng, unit.geocode_source = 40.1, -83.1, "nominatim"
+    db.add(Commute(unit_id=unit.id, destination="osu_union", mode="walk", minutes=50))
+    db.commit()
+
+    upsert_listing(db, raw(source_id="s", street="55 E Stewart Ave", unit=None, lat=None, lng=None))
+    db.commit()
+    db.expire_all()
+    units = db.exec(select(Unit)).all()
+    assert len(units) == 1
+    assert (units[0].street, units[0].unit) == ("55 E Stewart Ave", None)
+    assert units[0].lat is None  # re-geocoded on the next enrich
+    assert db.exec(select(Commute)).all() == []
+
+
+def test_changed_address_leaves_shared_unit(db):
+    upsert_listing(db, raw(source_id="s"))
+    upsert_listing(db, raw(source="krg", source_id="k"))
+    db.commit()
+    assert len(db.exec(select(Unit)).all()) == 1
+    # The OSU listing now reports a different address; KRG's listing keeps the original unit.
+    upsert_listing(db, raw(source_id="s", street="99 Other St", lat=40.05, lng=-83.05))
+    db.commit()
+    db.expire_all()
+    units = db.exec(select(Unit)).all()
+    assert len(units) == 2
+    osu = db.exec(select(SourceListing).where(SourceListing.source_id == "s")).one()
+    assert db.get(Unit, osu.unit_id).street == "99 Other St"

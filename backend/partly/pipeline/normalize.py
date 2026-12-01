@@ -99,7 +99,7 @@ _SUFFIXES = {
     "circle": "cir", "highway": "hwy", "square": "sq", "alley": "aly", "way": "way",
 }
 _UNIT_RE = re.compile(
-    r"(?:\b(?:apt|apartment|unit|suite|ste|rm|room)\.?\s*|#\s*)([a-z0-9][a-z0-9-]*)\b", re.I
+    r"(?:\b(?:apt|apartment|unit|suite|ste|rm|room)\b\.?\s*|#\s*)([a-z0-9][a-z0-9-]*)\b", re.I
 )
 
 

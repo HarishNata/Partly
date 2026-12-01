@@ -37,6 +37,8 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
                 except Exception as e:  # one bad listing shouldn't sink the run
                     session.rollback()
                     scraper.errors.append(f"{raw.source_id}: upsert {e}")
+                    # It wasn't marked seen, so deactivating now would hide a live listing.
+                    scraper.complete = False
                     continue
                 run.seen += 1
                 run.created += res.created
