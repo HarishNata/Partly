@@ -154,8 +154,8 @@ def _parse_landlord(tree) -> RawLandlord | None:
         return manager
     owner_link = tree.css_first("a[id$='HypLandlord']")
     name = clean_text(owner_link.text()) if owner_link else None
-    if name and not is_placeholder_name(name) and contact is None:
-        return RawLandlord(name=name)  # a real owner name with no contact block
+    if name and not is_placeholder_name(name):
+        return RawLandlord(name=name)  # a real owner, but no usable contact details
     return None
 
 

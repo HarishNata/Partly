@@ -158,3 +158,10 @@ class TestOsuPlaceholderLandlord:
     def test_real_owner_listing_is_unchanged(self):
         r = osu_offcampus.parse_detail(fixture("osu_offcampus/detail_10128.html"), "10128")
         assert r.landlord.name == "S&G Properties" and r.landlord.email == "osuapartments1@yahoo.com"
+
+    def test_real_owner_name_kept_when_contact_block_is_the_portal_office(self):
+        html = fixture("osu_offcampus/detail_22369_no_landlord.html").replace(
+            ">*Landlord Not Listed</a>", ">Real Owner LLC</a>")  # owner link only
+        r = osu_offcampus.parse_detail(html, "22369")
+        assert r.landlord.name == "Real Owner LLC"
+        assert r.landlord.phone is None and r.landlord.email is None  # not the OSU office's

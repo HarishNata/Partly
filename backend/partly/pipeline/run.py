@@ -10,7 +10,7 @@ from ..models import CrawlRun, Unit, utcnow
 from ..scrapers.base import Fetcher
 from ..scrapers.registry import SCRAPERS
 from .commute import compute_commutes, units_needing_commutes
-from .dedupe import deactivate_unseen, upsert_listing
+from .dedupe import deactivate_unseen, delete_orphan_landlords, upsert_listing
 from .geocode import geocode
 
 log = logging.getLogger(__name__)
@@ -56,6 +56,9 @@ def crawl_source(name: str, fetcher: Fetcher | None = None, max_pages: int | Non
                     log.info("%s: %d listings", name, counts["seen"])
             if scraper.complete and counts["seen"] > 0:
                 counts["deactivated"] = deactivate_unseen(session, name, started)
+            removed = delete_orphan_landlords(session)
+            if removed:
+                log.info("%s: removed %d landlord(s) no longer referenced", name, removed)
             else:
                 log.warning("%s: partial crawl, skipping inactivation", name)
             run.status = "ok" if scraper.complete and not scraper.errors else "partial"

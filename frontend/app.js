@@ -9,6 +9,12 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const clamp = (n) => Math.max(0, Math.min(1, n));
   const byId = (id) => data.listings.find((l) => l.id === id);
+  // Only http(s) URLs become links: a "javascript:" (or other) URL from any data source must
+  // never be clickable.
+  const safeUrl = (u) => {
+    try { return ["http:", "https:"].includes(new URL(u, location.href).protocol) ? u : null; }
+    catch { return null; }
+  };
   const money = (n) => (n == null ? "—" : `$${Math.round(n).toLocaleString()}`);
   const fmtDate = (iso, opts = { month: "short", day: "numeric" }) => new Date(iso).toLocaleDateString(undefined, opts);
   const fmtTime = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
@@ -119,7 +125,7 @@
     // No owner to contact (e.g. a student sublet on the OSU portal): send people to the source
     // listing, which carries whatever contact the poster gave, instead of a fake conversation.
     if (l.hasOwner === false && l.outreach === "none") {
-      return l.url
+      return safeUrl(l.url)
         ? `<a class="btn small primary" href="${esc(l.url)}" target="_blank" rel="noopener" title="Owner not listed: contact details are on the original listing">View listing ↗</a>`
         : `<span class="muted">Owner not listed</span>`;
     }
@@ -156,7 +162,7 @@
           ${l.perPersonOnly && l.beds > 1
             ? `<div class="price">${money(l.rentPerPerson)}<small>/person</small></div><div class="source">≈ ${money(l.rent)}/mo whole unit</div>`
             : `<div class="price">${money(l.rent)}<small>/mo</small></div>${l.rentPerPerson && l.beds > 1 ? `<div class="source">${money(l.rentPerPerson)}/person</div>` : ""}`}
-          <div class="source">via ${l.url ? `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.source)}</a>` : esc(l.source)}${l.otherSources > 0 ? ` +${l.otherSources}` : ""}</div>
+          <div class="source">via ${safeUrl(l.url) ? `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.source)}</a>` : esc(l.source)}${l.otherSources > 0 ? ` +${l.otherSources}` : ""}</div>
           ${actionFor(l)}
         </div>
       </article>`)

@@ -438,3 +438,34 @@ def test_missing_landlord_keeps_another_sources_landlord(db):
     unit = db.exec(select(Unit)).one()
     from partly.models import Landlord
     assert db.get(Landlord, unit.landlord_id).name == "Kohr Royer Griffith"
+
+
+def test_real_landlord_survives_a_crawl_with_no_landlord(db):
+    from partly.models import Landlord
+
+    upsert_listing(db, raw(source_id="s", landlord=RawLandlord(name="S&G Properties", phone="614-395-1993")))
+    db.commit()
+    upsert_listing(db, raw(source_id="s", landlord=None))  # e.g. the contact block failed to parse once
+    db.commit()
+    unit = db.exec(select(Unit)).one()
+    assert db.get(Landlord, unit.landlord_id).name == "S&G Properties"
+
+
+def test_orphan_landlords_are_removed_after_a_crawl(db, monkeypatch):
+    from partly.models import Landlord
+    from partly.pipeline import run as runmod
+    from partly.scrapers.base import BaseScraper
+
+    db.add(Landlord(name="*Landlord Not Listed", name_key="landlord not listed"))  # left over, unused
+    db.commit()
+
+    class Fake(BaseScraper):
+        name = "krg"
+
+        def scrape(self):
+            yield raw(source="krg", source_id="1", street="1 A St", landlord=RawLandlord(name="Kohr Royer Griffith"))
+
+    monkeypatch.setitem(runmod.SCRAPERS, "krg", Fake)
+    runmod.crawl_source("krg", fetcher=object())
+    db.expire_all()
+    assert [l.name for l in db.exec(select(Landlord)).all()] == ["Kohr Royer Griffith"]  # in use: kept

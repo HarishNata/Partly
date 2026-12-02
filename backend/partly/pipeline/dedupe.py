@@ -105,16 +105,14 @@ def _readdress(session: Session, unit: Unit, key: str, raw: RawListing):
 
 
 def _apply_unit_fields(unit: Unit, raw: RawListing, landlord: Landlord | None,
-                       only_this_source: bool = True):
+                       clear_stale_landlord: bool = False):
     for attr in ("zip", "neighborhood", "beds", "baths", "sqft", "property_type"):
         value = getattr(raw, attr)
         if value is not None:
             setattr(unit, attr, value)
     if landlord is not None:
         unit.landlord_id = landlord.id
-    elif only_this_source:
-        # This listing now names no landlord (e.g. a placeholder we used to store): drop the
-        # old one, unless another source's listing for this unit may have supplied it.
+    elif clear_stale_landlord:
         unit.landlord_id = None
     if raw.lat is not None and raw.lng is not None:
         moved = unit.lat is not None and haversine_m(unit.lat, unit.lng, raw.lat, raw.lng) > 25
@@ -167,9 +165,14 @@ def upsert_listing(session: Session, raw: RawListing, now=None) -> UpsertResult:
     if unit is None:
         unit = Unit(address_key=key, street=raw.street, unit=raw.unit, city=raw.city, state=raw.state,
                     first_seen=now)
-    others = unit.id is not None and session.exec(select(SourceListing.id).where(
-        SourceListing.unit_id == unit.id, SourceListing.source != raw.source)).first() is not None
-    coords_changed = _apply_unit_fields(unit, raw, landlord, only_this_source=not others)
+    # A listing that names no landlord only clears a stored *placeholder* one (e.g. the
+    # "*Landlord Not Listed" stored before the parser dropped it). A real landlord survives a
+    # crawl where the contact block happened not to parse; the next good crawl refreshes it.
+    stale = None
+    if landlord is None and unit.landlord_id is not None:
+        stale = session.get(Landlord, unit.landlord_id)
+    coords_changed = _apply_unit_fields(
+        unit, raw, landlord, clear_stale_landlord=stale is not None and is_placeholder_name(stale.name))
     unit.amenities = list(dict.fromkeys((unit.amenities or []) + raw.amenities))
     unit.photos = list(dict.fromkeys((unit.photos or []) + raw.photos))[:MAX_PHOTOS]
     unit.last_seen, unit.active = now, True
@@ -198,6 +201,15 @@ def upsert_listing(session: Session, raw: RawListing, now=None) -> UpsertResult:
                                   rent_per_person=listing.rent_per_person, seen_at=now))
         result.price_changed = not result.created
     return result
+
+
+def delete_orphan_landlords(session: Session) -> int:
+    """Delete landlords no unit points to (e.g. placeholders once units dropped them)."""
+    used = select(Unit.landlord_id).where(Unit.landlord_id.is_not(None))
+    orphans = session.exec(select(Landlord).where(Landlord.id.not_in(used))).all()
+    for landlord in orphans:
+        session.delete(landlord)
+    return len(orphans)
 
 
 def deactivate_unseen(session: Session, source: str, run_started) -> int:
