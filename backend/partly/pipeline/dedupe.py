@@ -16,7 +16,7 @@ from sqlmodel import Session, delete, select
 from ..models import Commute, Landlord, PriceSnapshot, SourceListing, Unit, utcnow
 from ..scrapers.base import RawLandlord, RawListing
 from .commute import haversine_m
-from .normalize import address_key, name_key, normalize_unit
+from .normalize import address_key, is_placeholder_name, name_key, normalize_unit
 
 FUZZY_METERS = 15.0
 FUZZY_RENT = 0.05
@@ -32,7 +32,7 @@ class UpsertResult:
 
 
 def upsert_landlord(session: Session, raw: RawLandlord | None) -> Landlord | None:
-    if raw is None or not raw.name.strip():
+    if raw is None or is_placeholder_name(raw.name):  # e.g. "*Landlord Not Listed", "Unknown"
         return None
     key = name_key(raw.name)
     landlord = session.exec(select(Landlord).where(Landlord.name_key == key)).first()
@@ -104,13 +104,18 @@ def _readdress(session: Session, unit: Unit, key: str, raw: RawListing):
         session.exec(delete(Commute).where(Commute.unit_id == unit.id))
 
 
-def _apply_unit_fields(unit: Unit, raw: RawListing, landlord: Landlord | None):
+def _apply_unit_fields(unit: Unit, raw: RawListing, landlord: Landlord | None,
+                       only_this_source: bool = True):
     for attr in ("zip", "neighborhood", "beds", "baths", "sqft", "property_type"):
         value = getattr(raw, attr)
         if value is not None:
             setattr(unit, attr, value)
     if landlord is not None:
         unit.landlord_id = landlord.id
+    elif only_this_source:
+        # This listing now names no landlord (e.g. a placeholder we used to store): drop the
+        # old one, unless another source's listing for this unit may have supplied it.
+        unit.landlord_id = None
     if raw.lat is not None and raw.lng is not None:
         moved = unit.lat is not None and haversine_m(unit.lat, unit.lng, raw.lat, raw.lng) > 25
         if unit.lat is None or unit.geocode_source != "listing" or moved:
@@ -162,7 +167,9 @@ def upsert_listing(session: Session, raw: RawListing, now=None) -> UpsertResult:
     if unit is None:
         unit = Unit(address_key=key, street=raw.street, unit=raw.unit, city=raw.city, state=raw.state,
                     first_seen=now)
-    coords_changed = _apply_unit_fields(unit, raw, landlord)
+    others = unit.id is not None and session.exec(select(SourceListing.id).where(
+        SourceListing.unit_id == unit.id, SourceListing.source != raw.source)).first() is not None
+    coords_changed = _apply_unit_fields(unit, raw, landlord, only_this_source=not others)
     unit.amenities = list(dict.fromkeys((unit.amenities or []) + raw.amenities))
     unit.photos = list(dict.fromkeys((unit.photos or []) + raw.photos))[:MAX_PHOTOS]
     unit.last_seen, unit.active = now, True

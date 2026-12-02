@@ -12,6 +12,7 @@ from sqlmodel import Session, select
 
 from ..config import REPO_DIR, settings
 from ..db import get_engine, init_db
+from ..pipeline.normalize import is_placeholder_name
 from ..models import Commute, CrawlRun, Landlord, PriceSnapshot, SourceListing, Unit, utcnow
 from ..scrapers.registry import SCRAPERS
 
@@ -102,7 +103,8 @@ def _serialize(unit: Unit, listings: list[SourceListing], commutes: dict, landlo
             "rent_per_person": l.rent_per_person, "active": l.active,
             "first_seen": l.first_seen.isoformat(), "last_seen": l.last_seen.isoformat(),
         } for l in listings],
-        "landlord": None if landlord is None else {
+        # Placeholder names stored before the parser learned to drop them are hidden here too.
+        "landlord": None if landlord is None or is_placeholder_name(landlord.name) else {
             "name": landlord.name, "phone": landlord.phone, "email": landlord.email,
             "website": landlord.website, "address": landlord.address,
         },

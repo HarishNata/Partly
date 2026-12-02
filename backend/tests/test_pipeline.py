@@ -400,3 +400,41 @@ def test_crawl_run_records_connection_mode(db, monkeypatch):
     custom = Fetcher(user_agent="t", min_delay=0, client=httpx.Client(transport=httpx.MockTransport(
         lambda r: httpx.Response(404))))
     assert runmod.crawl_source("krg", fetcher=custom).connection_mode == "custom"
+
+
+def test_placeholder_landlord_is_never_stored(db):
+    from partly.models import Landlord
+    from partly.pipeline.dedupe import upsert_landlord
+
+    assert upsert_landlord(db, RawLandlord(name="*Landlord Not Listed", phone="614-292-0100")) is None
+    assert upsert_landlord(db, RawLandlord(name="Unknown")) is None
+    assert db.exec(select(Landlord)).all() == []
+
+
+def test_stale_placeholder_landlord_is_cleared_on_next_crawl(db):
+    from partly.models import Landlord
+
+    # Stored before the fix: the unit points at the placeholder "landlord".
+    upsert_listing(db, raw(source_id="22369"))
+    db.commit()
+    unit = db.exec(select(Unit)).one()
+    stale = Landlord(name="*Landlord Not Listed", name_key="landlord not listed", phone="614-292-0100")
+    db.add(stale)
+    db.commit()
+    unit.landlord_id = stale.id
+    db.add(unit)
+    db.commit()
+
+    upsert_listing(db, raw(source_id="22369", landlord=None))  # the fixed parser reports none
+    db.commit()
+    db.expire_all()
+    assert db.get(Unit, unit.id).landlord_id is None
+
+
+def test_missing_landlord_keeps_another_sources_landlord(db):
+    upsert_listing(db, raw(source="krg", source_id="k", landlord=RawLandlord(name="Kohr Royer Griffith")))
+    upsert_listing(db, raw(source_id="s", landlord=None))  # same unit via OSU, no landlord
+    db.commit()
+    unit = db.exec(select(Unit)).one()
+    from partly.models import Landlord
+    assert db.get(Landlord, unit.landlord_id).name == "Kohr Royer Griffith"

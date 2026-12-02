@@ -66,3 +66,14 @@ def test_unit_keywords_must_be_whole_words():
     assert split_unit("55 E Stewart Ave Apt. 2") == ("55 E Stewart Ave", "2")
     assert split_unit("100 Steelwood Rd Ste 300") == ("100 Steelwood Rd", "300")
     assert split_unit("12 Unity Ave Unit B") == ("12 Unity Ave", "B")
+
+
+def test_placeholder_names():
+    from partly.pipeline.normalize import is_placeholder_name
+
+    for name in ["*Landlord Not Listed", "Landlord not listed", "Not provided", "Unknown", "N/A", "na",
+                 "  ", "", None, "---", "*anything the portal marks", "Owner not available"]:
+        assert is_placeholder_name(name), name
+    for name in ["S&G Properties", "Unknown Properties LLC", "N/A Rentals Co", "Not Listed Realty Group",
+                 "Pella Company", "Nate's Properties"]:
+        assert not is_placeholder_name(name), name

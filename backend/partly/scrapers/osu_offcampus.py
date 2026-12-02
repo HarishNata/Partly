@@ -14,7 +14,7 @@ from urllib.parse import urljoin
 from selectolax.lexbor import LexborHTMLParser
 
 from ..pipeline.normalize import (
-    clean_text, normalize_phone, parse_baths, parse_beds, parse_date, parse_int,
+    clean_text, is_placeholder_name, normalize_phone, parse_baths, parse_beds, parse_date, parse_int,
     parse_money, parse_money_range, split_unit, yes,
 )
 from .base import BaseScraper, is_gone, RawLandlord, RawListing
@@ -101,6 +101,64 @@ def _parse_contact(node) -> RawLandlord | None:
     )
 
 
+# The portal fills listings that have no owner (mostly student sublets) with its own office:
+# owner "*Landlord Not Listed", manager "Brutus Buckeye" (the OSU mascot) at the Ohio Union,
+# and the Off-Campus office's phone/email. None of that reaches the actual landlord.
+OSU_OFFICE_PHONE = "614-292-0100"
+OSU_PLACEHOLDER_MANAGERS = {"brutus buckeye"}
+
+
+def _is_portal_placeholder(contact: RawLandlord | None) -> bool:
+    if contact is None or is_placeholder_name(contact.name):
+        return True
+    if contact.name.strip().lower() in OSU_PLACEHOLDER_MANAGERS:
+        return True
+    office_email = (contact.email or "").lower().endswith("@osu.edu")
+    return contact.phone == OSU_OFFICE_PHONE and (office_email or contact.email is None)
+
+
+def _parse_manager(tree) -> RawLandlord | None:
+    """The optional "Property Manager" section (name/address/phone list)."""
+    for h2 in tree.css("h2"):
+        if h2.text(strip=True) != "Property Manager":
+            continue
+        ul = h2.next
+        while ul is not None and ul.tag != "ul":
+            ul = ul.next
+        if ul is None:
+            return None
+        fields = {}
+        for li in ul.css("li"):
+            strong = li.css_first("strong")
+            if strong:
+                label = clean_text(strong.text()).rstrip(":").lower()
+                value_html = (li.html or "").split("</strong>", 1)[-1]
+                # Multi-line values (the address) use <br>: keep the lines separate.
+                lines = [clean_text(LexborHTMLParser(part).text()) for part in re.split(r"<br\s*/?>", value_html)]
+                fields[label] = ", ".join(l for l in lines if l) or None
+        if not fields.get("name"):
+            return None
+        return RawLandlord(name=fields["name"], phone=normalize_phone(fields.get("phone")),
+                           email=fields.get("email"), address=fields.get("address"))
+    return None
+
+
+def _parse_landlord(tree) -> RawLandlord | None:
+    """Who to contact: the owner's contact block, else a real Property Manager, else nobody.
+    Portal placeholders are never returned as a landlord."""
+    contact = _parse_contact(tree.css_first("#contact p"))
+    if not _is_portal_placeholder(contact):
+        return contact
+    manager = _parse_manager(tree)
+    if not _is_portal_placeholder(manager):
+        return manager
+    owner_link = tree.css_first("a[id$='HypLandlord']")
+    name = clean_text(owner_link.text()) if owner_link else None
+    if name and not is_placeholder_name(name) and contact is None:
+        return RawLandlord(name=name)  # a real owner name with no contact block
+    return None
+
+
 def interpret_rent(low: Optional[int], high: Optional[int], beds: Optional[float],
                    room_only: bool) -> tuple[Optional[int], Optional[int]]:
     """Return (whole_unit_rent, per_person_rent).
@@ -181,10 +239,7 @@ def parse_detail(html: str, property_id: str, card: dict | None = None) -> RawLi
     city_state = info.get("City", "Columbus, OH")
     city, _, state = city_state.partition(",")
 
-    landlord = _parse_contact(tree.css_first("#contact p"))
-    owner_link = tree.css_first("a[id$='HypLandlord']")
-    if owner_link and landlord is None:
-        landlord = RawLandlord(name=clean_text(owner_link.text()) or "Unknown")
+    landlord = _parse_landlord(tree)
 
     move_in = parse_date(info.get("Move In Date"))
     return RawListing(

@@ -145,6 +145,22 @@ def address_key(street: str, unit: str | None) -> str:
     return f"{normalize_street(street)}|{normalize_unit(unit)}"
 
 
+_PLACEHOLDER_NAMES = re.compile(
+    r"^\W*(?:(?:landlord|owner|manager|property manager)\s+)?not\s+(?:listed|provided|available)\W*$"
+    r"|^\W*(?:unknown|n/?a|none|tbd|-+)\W*$",
+    re.I,
+)
+
+
+def is_placeholder_name(name: str | None) -> bool:
+    """True for names that stand in for "no landlord given": "*Landlord Not Listed",
+    "Unknown", "N/A", and the like. Leading "*" marks portal-generated placeholders."""
+    if not name or not name.strip():
+        return True
+    t = name.strip()
+    return t.startswith("*") or bool(_PLACEHOLDER_NAMES.match(t))
+
+
 def name_key(name: str) -> str:
     t = name.lower().replace("&", " and ")
     t = re.sub(r"\b(llc|inc|ltd|co|company|corp|corporation)\b", " ", t)

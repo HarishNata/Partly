@@ -99,3 +99,17 @@ def test_meta_reports_redirects(client, db):
 def test_frontend_served(client):
     r = client.get("/")
     assert r.status_code == 200 and "<title>Partly</title>" in r.text
+
+
+def test_api_hides_stored_placeholder_landlord(client, db):
+    from partly.models import Landlord
+
+    unit = db.exec(select(Unit)).first()
+    stale = Landlord(name="*Landlord Not Listed", name_key="landlord not listed", phone="614-292-0100",
+                     email="offcampus@osu.edu")
+    db.add(stale)
+    db.commit()
+    unit.landlord_id = stale.id
+    db.add(unit)
+    db.commit()
+    assert client.get(f"/api/listings/{unit.id}").json()["landlord"] is None

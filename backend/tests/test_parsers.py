@@ -131,3 +131,30 @@ def test_osu_detail_404_is_not_an_error():
 def test_krg_links_with_trailing_slash_still_parse():
     html = fixture("krg/campus_rentals.html").replace("/unit-details?unitid=", "/unit-details/?unitid=")
     assert len(krg.parse_list_page(html)) == 12
+
+
+class TestOsuPlaceholderLandlord:
+    """Listings with no owner (student sublets) carry the portal's own office as contact."""
+
+    def test_placeholder_owner_and_manager_give_no_landlord(self):
+        card = {"id": "22369", "title": "85 East 13 Avenue  (Sublet)", "fields": {}, "image": None}
+        r = osu_offcampus.parse_detail(fixture("osu_offcampus/detail_22369_no_landlord.html"), "22369", card)
+        assert r.landlord is None  # not "*Landlord Not Listed" / the OSU office / Brutus Buckeye
+        assert r.street == "85 East 13 Avenue" and r.rent_per_person == 500  # the listing itself still parses
+
+    def test_real_property_manager_is_used_when_owner_is_a_placeholder(self):
+        import re
+
+        html = fixture("osu_offcampus/detail_22369_no_landlord.html").replace("Brutus Buckeye", "Campus Rentals LLC")
+        html = re.sub(r"(<strong>Phone: </strong>\s*)614-292-0100", r"\g<1>614-555-0142", html)
+        r = osu_offcampus.parse_detail(html, "22369")
+        assert r.landlord.name == "Campus Rentals LLC" and r.landlord.phone == "614-555-0142"
+        assert r.landlord.address == "1739 N. High Street, Columbus, OH 43210"  # lines kept apart
+
+    def test_manager_with_office_phone_is_still_a_placeholder(self):
+        html = fixture("osu_offcampus/detail_22369_no_landlord.html").replace("Brutus Buckeye", "Someone Else")
+        assert osu_offcampus.parse_detail(html, "22369").landlord is None  # OSU office phone
+
+    def test_real_owner_listing_is_unchanged(self):
+        r = osu_offcampus.parse_detail(fixture("osu_offcampus/detail_10128.html"), "10128")
+        assert r.landlord.name == "S&G Properties" and r.landlord.email == "osuapartments1@yahoo.com"
