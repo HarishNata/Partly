@@ -37,6 +37,14 @@
           <label for="i-commute">Max door-to-door commute: <strong id="i-commute-val"></strong></label>
           <input id="i-commute" type="range" min="10" max="60" step="5">
         </div>
+        <div class="field">
+          <label for="i-mode">Getting there by</label>
+          <select id="i-mode">
+            <option value="walk">Walking</option>
+            <option value="bike">Bike</option>
+            <option value="drive">Car</option>
+          </select>
+        </div>
         <button class="btn primary block" type="submit">Update search</button>
       </form>
 
@@ -45,7 +53,7 @@
         <div id="weights"></div>
       </div>
 
-      <div class="mock-note">Showing mock data</div>
+      <div class="mock-note" id="data-note">Loading…</div>
     </aside>
 
     <main class="main">
@@ -72,6 +80,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="mock-data.js"></script>
+  <script src="api.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
