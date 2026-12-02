@@ -45,6 +45,7 @@ window.PartlyAPI = (() => {
       photo: (r.photos || [])[0] || null,
       landlord: (r.landlord && r.landlord.name) || "Owner not listed",
       contact: r.landlord,
+      hasOwner: !!r.landlord, // false: the source names no owner, so there's nobody to message
       daysListed: r.days_listed,
       otherSources: (r.sources || []).filter((s) => s.active).length - 1,
       outreach: "none",

@@ -116,6 +116,13 @@
   // ---- Listings -----------------------------------------------------------
 
   function actionFor(l) {
+    // No owner to contact (e.g. a student sublet on the OSU portal): send people to the source
+    // listing, which carries whatever contact the poster gave, instead of a fake conversation.
+    if (l.hasOwner === false && l.outreach === "none") {
+      return l.url
+        ? `<a class="btn small primary" href="${esc(l.url)}" target="_blank" rel="noopener" title="Owner not listed: contact details are on the original listing">View listing ↗</a>`
+        : `<span class="muted">Owner not listed</span>`;
+    }
     if (l.outreach === "none") return `<button class="btn small primary" data-act="message" data-id="${l.id}">Message landlord</button>`;
     if (l.outreach === "replied") return `<button class="btn small primary" data-act="book" data-id="${l.id}">Book viewing</button>`;
     if (l.outreach === "booked") return `<button class="btn small" data-act="show-viewing">See viewing</button>`;
